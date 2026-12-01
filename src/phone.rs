@@ -53,52 +53,50 @@ pub struct PhoneSession {
     session_epoch_ms: u64,
     /// Held while the mirror records (not while it only previews).
     busy: Option<crate::retention::Recording>,
-    /// The Mac's microphones while recording. With `backupMics` they record the narration too,
-    /// every input in `mic::recording_order` at once, and the movie's microphone (the first of
-    /// them) is the last backup (`narrate`). Otherwise only for the capsule's live waveform and
-    /// words: the helper records the narration into the movie, where Scrawl can't hear it until
-    /// the end.
+    /// The Mac's microphones while recording: every input in the order at once, the Mac's own
+    /// among them (`audio::AudioRecorder`), kept going whatever they do. They record the
+    /// narration; the movie's own track (the built-in microphone) is the last backup (`narrate`).
     listen: Option<crate::audio::AudioRecorder>,
-    /// Whether `listen` records the narration (`backupMics`).
+    /// Whether `listen` records (it couldn't start).
     narrating: bool,
 }
 
-/// What the Mac's inputs heard during an iPhone capture (`backupMics`), starting `late_ms` after
-/// the movie's first frame (earlier when negative).
+/// What the Mac's inputs heard during an iPhone capture, starting `late_ms` after the movie's
+/// first frame (earlier when negative).
 pub struct Narration {
     pub audio: crate::audio::RecordedAudio,
     pub late_ms: i64,
 }
 
-/// The Mac's microphones for a recording: all of them, recording (`backupMics`), else one only
-/// for showing live audio. Returns whether they record.
-fn mac_microphones() -> (Option<crate::audio::AudioRecorder>, bool) {
-    if crate::handoff::experiment("backupMics") {
-        let recorder = crate::audio::AudioRecorder::start()
-            .inspect_err(|error| scrawl_log(format!("iPhone narration: {error:#}")))
-            .ok();
-        let narrating = recorder.is_some();
-        (recorder, narrating)
-    } else {
-        (crate::audio::AudioRecorder::listen(), false)
+/// The Mac's microphones for a recording into `bundle`. Returns whether they record.
+fn mac_microphones(bundle: Option<&Path>) -> (Option<crate::audio::AudioRecorder>, bool) {
+    let recorder = match bundle {
+        Some(bundle) => crate::audio::AudioRecorder::start_in(bundle),
+        None => crate::audio::AudioRecorder::start(),
     }
+    .inspect_err(|error| scrawl_log(format!("iPhone narration: {error:#}")))
+    .ok();
+    let narrating = recorder.is_some();
+    (recorder, narrating)
 }
 
-/// The microphone the helper records into the movie: the first input of the order with
-/// `backupMics`, else the chosen one (`None`: the macOS default).
+/// The microphone the helper records into the movie, the narration's last backup: one nothing can
+/// take, so the movie never loses it partway (AirPods the iPhone takes would end the movie): the
+/// Mac's own microphone, else a wired one, else none (`None`).
 fn movie_microphone() -> Option<(String, String)> {
-    if crate::handoff::experiment("backupMics") {
-        let inputs = crate::mic::inputs();
-        let order = crate::mic::recording_order(
-            crate::mic::order().as_deref(),
-            crate::mic::choice().as_ref(),
-            &inputs,
-        );
-        if let Some(first) = order.into_iter().next() {
-            return Some((first.id, first.name));
-        }
-    }
-    crate::mic::choice().map(|choice| (choice.id, choice.name))
+    let inputs = crate::mic::inputs();
+    let kinds = crate::mic::kinds();
+    inputs
+        .built_in
+        .as_deref()
+        .and_then(|id| inputs.find(id))
+        .or_else(|| {
+            inputs
+                .devices
+                .iter()
+                .find(|d| kinds.get(&d.id) == Some(&crate::mic::Kind::Wired))
+        })
+        .map(|input| (input.id.clone(), input.name.clone()))
 }
 
 pub struct PhoneRecording {
@@ -108,7 +106,7 @@ pub struct PhoneRecording {
     pub offset_ms: u64,
     /// M presses in the mirror, on the movie's clock.
     pub flags: Vec<u64>,
-    /// What the Mac's inputs heard (`backupMics`).
+    /// What the Mac's inputs heard.
     pub narration: Option<Narration>,
 }
 
@@ -186,10 +184,14 @@ impl PhoneSession {
         {
             command.arg("--device").arg(id);
         }
-        // Narration comes from the Mac's microphone: the chosen one, if any (the first of the
-        // order with `backupMics`).
-        if let Some((id, name)) = movie_microphone() {
-            command.args(["--microphone", &id, "--microphone-name", &name]);
+        // The movie's sound is the Mac's own microphone, never one another device can take.
+        match movie_microphone() {
+            Some((id, name)) => {
+                command.args(["--microphone", &id, "--microphone-name", &name]);
+            }
+            None => {
+                command.arg("--no-microphone");
+            }
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -315,7 +317,7 @@ impl PhoneSession {
         })
         .map(|mut session| {
             if session.busy.is_some() {
-                (session.listen, session.narrating) = mac_microphones();
+                (session.listen, session.narrating) = mac_microphones(movie.and_then(Path::parent));
             }
             session
         })
@@ -328,7 +330,7 @@ impl PhoneSession {
         self.busy
             .get_or_insert_with(crate::retention::Recording::start);
         self.listen.take();
-        (self.listen, self.narrating) = mac_microphones();
+        (self.listen, self.narrating) = mac_microphones(movie.parent());
         {
             let mut state = self.lock();
             state.recording_epoch_ms = None;
@@ -501,7 +503,7 @@ pub struct MovieCapture {
     pub context: BTreeMap<String, String>,
     pub context_changes: Vec<ContextChange>,
     pub screens: Vec<ScreenSpan>,
-    /// What the Mac's inputs heard (`backupMics`): merged with the movie's track, which is then
+    /// What the Mac's inputs heard: merged with the movie's track, which is then
     /// the last backup.
     pub narration: Option<Narration>,
 }
@@ -509,7 +511,7 @@ pub struct MovieCapture {
 /// Each input's track and the narration as a whole, on the movie's clock (`narrate`).
 type Narrated = (Vec<f32>, Option<String>, Vec<(String, Vec<f32>)>);
 
-/// The narration on the movie's clock: the Mac's inputs (`backupMics`) first, the movie's own
+/// The narration on the movie's clock: the Mac's inputs first, the movie's own
 /// track standing in for each second they didn't hear. Returns the samples, what stood in, and
 /// every input's track (the movie's last) to choose from later (`tracks`).
 fn narrate(narration: &Narration, movie: Option<&[f32]>) -> Result<Narrated> {
@@ -699,7 +701,7 @@ pub fn build_movie_bundle(
         let audio_started = Instant::now();
         let exported = helper::export_audio(&capture.movie, &wav)
             .and_then(|()| crate::audio::recorded_audio_from_wav(std::fs::read(&wav)?));
-        // With the Mac's inputs (`backupMics`), what they heard before the movie's first frame
+        // What the Mac's inputs heard before the movie's first frame
         // too: the mirror takes a few seconds to start, and words said then belong at 0:00.
         let mut pre_roll = Vec::new();
         let exported = match &capture.narration {
@@ -812,7 +814,12 @@ pub fn build_movie_bundle(
 
 /// Builds the bundle of an iPhone capture whose app died before building it, from the mirror's
 /// movie alone (`recover`): its picture and narration, no ink or clicks.
-pub fn recover_movie(bundle_dir: &Path, movie: &Path) -> Result<(PathBuf, ScrawlBundle, String)> {
+/// `narration`: what the Mac's inputs kept on disk while recording (`audio::SPOOL`), if anything.
+pub fn recover_movie(
+    bundle_dir: &Path,
+    movie: &Path,
+    narration: Option<Narration>,
+) -> Result<(PathBuf, ScrawlBundle, String)> {
     let probe = helper::probe(movie)?;
     let name = "iPhone";
     build_movie_bundle(
@@ -834,7 +841,7 @@ pub fn recover_movie(bundle_dir: &Path, movie: &Path) -> Result<(PathBuf, Scrawl
             context: BTreeMap::new(),
             context_changes: Vec::new(),
             screens: Vec::new(),
-            narration: None,
+            narration,
         },
     )
 }

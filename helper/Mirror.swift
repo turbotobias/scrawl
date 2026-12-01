@@ -75,10 +75,11 @@ enum Phone {
 ///   {"event":"warning", message}                         e.g. no microphone, so no narration
 /// Commands on stdin: `show`, `hide`, `start [PATH]`, `stop`, `cancel`. End of input means stop.
 final class Mirror: NSObject, NSApplicationDelegate, NSWindowDelegate, AVCaptureFileOutputRecordingDelegate {
-  static func run(output: URL?, previewOnly: Bool = false, hiddenPreview: Bool = false, deviceID: String?, microphone: (id: String, name: String)? = nil) -> Never {
+  static func run(output: URL?, previewOnly: Bool = false, hiddenPreview: Bool = false, deviceID: String?, microphone: (id: String, name: String)? = nil, withoutMicrophone: Bool = false) -> Never {
     let app = NSApplication.shared
     let mirror = Mirror(output: output, previewOnly: previewOnly, hiddenPreview: hiddenPreview, deviceID: deviceID)
     mirror.microphone = microphone
+    mirror.withoutMicrophone = withoutMicrophone
     app.setActivationPolicy(.accessory)
     app.delegate = mirror
     withExtendedLifetime(mirror) { app.run() }
@@ -89,8 +90,12 @@ final class Mirror: NSObject, NSApplicationDelegate, NSWindowDelegate, AVCapture
   var previewOnly: Bool
   var hiddenPreview: Bool
   let deviceID: String?
-  /// The microphone chosen in Settings (CoreAudio UID, which is `AVCaptureDevice.uniqueID`).
+  /// The microphone the movie records (CoreAudio UID, which is `AVCaptureDevice.uniqueID`):
+  /// Scrawl passes the Mac's own, which no other device can take, since losing the movie's input
+  /// partway ends the movie. Scrawl records the narration from every input itself.
   var microphone: (id: String, name: String)?
+  /// No microphone in the movie (`--no-microphone`): none that can't be taken is connected.
+  var withoutMicrophone = false
   lazy var session = AVCaptureSession()
   lazy var movieOutput = AVCaptureMovieFileOutput()
   let queue = DispatchQueue(label: "dev.kitlangton.scrawl.helper.session")
@@ -163,7 +168,7 @@ final class Mirror: NSObject, NSApplicationDelegate, NSWindowDelegate, AVCapture
     fitWindow()
 
     var mic: AVCaptureDeviceInput?
-    if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
+    if !withoutMicrophone, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized {
       // The chosen microphone, else the macOS default: a missing one never costs the narration.
       let chosen = microphone.flatMap { AVCaptureDevice(uniqueID: $0.id) }
       let fallback = AVCaptureDevice.default(for: .audio)

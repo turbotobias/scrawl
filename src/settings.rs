@@ -623,8 +623,8 @@ pub struct View {
     pub auto_send: bool,
     pub shortcuts: Vec<ShortcutView>,
     pub microphone: MicrophoneView,
-    /// The inputs a capture records from at once, first preferred (`backupMics`); `None`
-    /// without the experiment, and the window shows the popup instead.
+    /// The inputs a capture records from at once, first preferred (`None`: the window shows the
+    /// popup instead).
     pub microphones: Option<MicrophonesView>,
     /// Show what the microphone hears while recording (`liveAudio`).
     pub live_audio: bool,
@@ -1440,13 +1440,11 @@ impl Panel {
                 self.inputs.as_ref(),
                 self.status(Permission::Microphone) == Status::Granted,
             ),
-            microphones: crate::handoff::experiment("backupMics").then(|| {
-                microphones_view(
-                    config.microphones.as_deref(),
-                    config.microphone.as_ref(),
-                    self.inputs.as_ref(),
-                )
-            }),
+            microphones: Some(microphones_view(
+                config.microphones.as_deref(),
+                config.microphone.as_ref(),
+                self.inputs.as_ref(),
+            )),
             live_audio: config.live_audio.unwrap_or(false),
             lower_playback: config.lower_playback.unwrap_or(false),
             playback_level: config.recording_volume(),

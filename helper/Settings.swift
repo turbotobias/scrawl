@@ -76,14 +76,14 @@ struct SettingsMicrophone: Decodable, Equatable {
   var meter: String?
 }
 
-/// One input in the order captures record from (`backupMics`).
+/// One input in the order captures record from.
 struct SettingsMicRow: Decodable, Equatable {
   var id: String
   var title: String
   var connected = true
 }
 
-/// The inputs a capture records from at once, first preferred; nil without `backupMics`.
+/// The inputs a capture records from at once, first preferred.
 struct SettingsMicrophones: Decodable, Equatable {
   var order: [SettingsMicRow] = []
   /// What could be added.

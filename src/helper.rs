@@ -261,6 +261,28 @@ pub fn probe(movie: &Path) -> Result<Probe> {
     run(&[os("probe"), movie.as_os_str()], Duration::from_secs(30))
 }
 
+#[derive(Deserialize)]
+struct Connected {
+    connected: bool,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Brings the Bluetooth device at `address` (`34:0E:22:4C:E5:1C`) back to this Mac: AirPods
+/// another device took (`scrawl-helper bluetooth-connect`).
+pub fn bluetooth_connect(address: &str) -> Result<()> {
+    let result: Connected = run(
+        &[os("bluetooth-connect"), std::ffi::OsStr::new(address)],
+        Duration::from_secs(20),
+    )?;
+    ensure!(
+        result.connected,
+        "{}",
+        result.message.unwrap_or_else(|| "not connected".into())
+    );
+    Ok(())
+}
+
 /// Re-encodes `movie` into `out` as HEVC with its long edge at most `max_edge`, audio copied and
 /// every sample at its original time. Runs at utility priority; minutes of video take seconds.
 pub fn shrink(movie: &Path, out: &Path, max_edge: u32) -> Result<crate::retention::Shrunk> {

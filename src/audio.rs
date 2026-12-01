@@ -1,9 +1,10 @@
 use std::io::Cursor;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use anyhow::{Context, Result, ensure};
+
+mod inputs;
 
 const SAMPLE_RATE: u32 = 16_000;
 
@@ -16,9 +17,9 @@ pub struct RecordedAudio {
     pub live: crate::live_transcribe::Slot,
     /// Whether the microphone gave anything (`Sound::of`).
     pub sound: Sound,
-    /// "used MacBook Pro Microphone from 0:42": a backup input stood in (`backupMics`, `merge`).
+    /// "used MacBook Pro Microphone from 0:42": a backup input stood in (`merge`).
     pub switched: Option<String>,
-    /// Each input's name and samples, lined up on this recording's clock (`backupMics`), so the
+    /// Each input's name and samples, lined up on this recording's clock, so the
     /// bundle can keep them to choose from (`tracks`).
     pub tracks: Vec<(String, Vec<f32>)>,
 }
@@ -80,88 +81,53 @@ fn clock(ms: u64) -> String {
     format!("{}:{:02}", ms / 60_000, ms / 1_000 % 60)
 }
 
+/// Records a capture's narration from every input at once, kept going whatever they do
+/// (`inputs`): each input fills a take on the recording's clock, and `stop` merges them (`merge`).
 pub struct AudioRecorder {
-    worker: Option<std::thread::JoinHandle<Result<()>>>,
-    stop_sender: Option<std::sync::mpsc::Sender<()>>,
-    samples: Arc<Mutex<Vec<f32>>>,
-    error: Arc<Mutex<Option<String>>>,
-    /// When the first input's first samples came, to line the backups up with it.
-    first: Arc<OnceLock<Instant>>,
-    /// The first input's name, and the backups recording beside it (`backupMics`).
-    name: Arc<Mutex<String>>,
-    backups: Arc<Mutex<Vec<Backup>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    wake: Option<std::sync::mpsc::Sender<inputs::Wake>>,
+    /// Sample 0 of every take.
+    start: Instant,
+    takes: inputs::Takes,
     live: Option<crate::live_transcribe::Live>,
     /// A live transcription only for showing the words (`live_audio`), dropped at stop.
     preview: Option<crate::live_transcribe::Live>,
-    /// The capsule's view of this recording (`live_audio::begin`): the feed's id, which
-    /// `follow_the_input_that_hears` moves to a backup while the first sends only silence.
-    shown: Option<Arc<Mutex<u64>>>,
-    /// Stops that watch.
-    following: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The capsule's view of this recording (`live_audio::begin`).
+    shown: Option<u64>,
+    watcher: Option<(
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    )>,
 }
 
-/// An input recording beside the first, in case that one hears nothing (`backupMics`).
-struct Backup {
-    name: String,
-    samples: Arc<Mutex<Vec<f32>>>,
-    error: Arc<Mutex<Option<String>>>,
-    first: Arc<OnceLock<Instant>>,
-}
+pub use inputs::{SPOOL, read_spool};
 
 impl AudioRecorder {
     pub fn start() -> Result<Self> {
-        Self::open(true)
+        Self::open(None)
     }
 
-    /// The microphone only for the capsule's waveform and words, while something else records the
-    /// narration (the iPhone mirror records it into its movie). `None` when live audio is off.
-    pub fn listen() -> Option<Self> {
-        if !crate::live_audio::wanted() {
-            return None;
-        }
-        Self::open(false)
-            .inspect_err(|error| crate::capture::scrawl_log(format!("Live audio: {error:#}")))
-            .ok()
+    /// Like `start`, writing every input's take into `bundle` as it records (`SPOOL`), so the
+    /// narration outlives a crash (`recover`).
+    pub fn start_in(bundle: &std::path::Path) -> Result<Self> {
+        Self::open(Some(bundle))
     }
 
-    /// `recording`: this is the capture's own audio, so the live transcription experiment runs on it.
-    fn open(recording: bool) -> Result<Self> {
-        let started = std::time::Instant::now();
-        let samples = Arc::new(Mutex::new(Vec::new()));
-        let error = Arc::new(Mutex::new(None));
-        let first = Arc::new(OnceLock::new());
-        let name = Arc::new(Mutex::new(String::new()));
-        let backups = Arc::new(Mutex::new(Vec::new()));
-        let (stop_sender, stop_receiver) = std::sync::mpsc::channel();
-        let worker_samples = Arc::clone(&samples);
-        let worker_error = Arc::clone(&error);
-        let worker_first = Arc::clone(&first);
-        let worker_name = Arc::clone(&name);
-        let worker_backups = Arc::clone(&backups);
-        let backup_mics = recording && crate::handoff::experiment("backupMics");
+    fn open(bundle: Option<&std::path::Path>) -> Result<Self> {
+        let started = Instant::now();
+        let takes: inputs::Takes = Arc::default();
+        // What the capsule shows and the words are heard from: the input the recording will use
+        // (`inputs::Watcher`), one continuous feed however often that changes.
+        let mix = Arc::new(Mutex::new(Vec::new()));
+        let (wake, woken) = std::sync::mpsc::channel();
+        let devices = wake.clone();
+        let worker_takes = Arc::clone(&takes);
         let worker = std::thread::Builder::new()
             .name("scrawl-audio".into())
             .spawn(move || {
-                let first = Track {
-                    samples: worker_samples,
-                    error: worker_error,
-                    first: worker_first,
-                };
-                let stream = if backup_mics {
-                    Self::open_streams(first, &worker_name, &worker_backups)
-                } else {
-                    Self::open_stream(first).map(|stream| vec![stream])
-                }
-                .inspect_err(|error| {
-                    crate::capture::scrawl_log(format!("Microphone startup failed: {error:#}"));
-                })?;
-                if recording {
+                inputs::run(started, true, true, worker_takes, woken, devices, || {
                     crate::ui::start_metric("audio_ready_ms", started);
-                }
-                // Stream never crosses threads. Disconnect also stops abandoned recorders.
-                let _ = stop_receiver.recv();
-                drop(stream);
-                Ok(())
+                });
             })
             .context("Could not spawn microphone worker")?;
         let show = crate::live_audio::wanted();
@@ -171,235 +137,80 @@ impl AudioRecorder {
             crate::capture::scrawl_log(format!("Live transcription: {error:#}"));
         };
         // The experiment's stream shows the words too; without it, one only for showing them.
-        let (live, preview) = if recording && crate::live_transcribe::wanted() {
-            let live = crate::live_transcribe::Live::start(Arc::clone(&samples), caption.clone());
+        let (live, preview) = if crate::live_transcribe::wanted() {
+            let live = crate::live_transcribe::Live::start(Arc::clone(&mix), caption.clone());
             (live.map_err(log).ok(), None)
         } else {
-            let preview = caption.clone().map(|caption| {
-                crate::live_transcribe::Live::preview(Arc::clone(&samples), caption)
-            });
+            let preview = caption
+                .clone()
+                .map(|caption| crate::live_transcribe::Live::preview(Arc::clone(&mix), caption));
             (None, preview.and_then(|p| p.map_err(log).ok()))
         };
-        let shown = show.then(|| {
-            Arc::new(Mutex::new(crate::live_audio::begin(
-                Arc::clone(&samples),
-                caption.clone(),
-            )))
-        });
-        let following = shown.as_ref().filter(|_| backup_mics).map(|shown| {
-            follow_the_input_that_hears(
-                Arc::clone(&samples),
-                Arc::clone(&backups),
-                caption,
-                Arc::clone(shown),
-            )
-        });
+        let shown = show.then(|| crate::live_audio::begin(Arc::clone(&mix), caption));
+        let spool = bundle.map(|dir| inputs::Spool::new(dir, crate::now_epoch_ms()));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mix = (shown.is_some() || live.is_some() || preview.is_some()).then_some(mix);
+        let watcher = inputs::Watcher::new(started, Arc::clone(&takes), mix, spool)
+            .spawn(Arc::clone(&done))
+            .map(|handle| (done, handle));
         Ok(Self {
             worker: Some(worker),
-            stop_sender: Some(stop_sender),
-            samples,
-            error,
-            first,
-            name,
-            backups,
+            wake: Some(wake),
+            start: started,
+            takes,
             live,
             preview,
             shown,
-            following,
+            watcher,
         })
     }
 
-    /// Every input `mic::recording_order` names, at once: the first that opens fills `first`,
-    /// the others record as backups. Falls back to `open_stream` when none opens.
-    fn open_streams(
-        first: Track,
-        name: &Mutex<String>,
-        backups: &Mutex<Vec<Backup>>,
-    ) -> Result<Vec<cpal::Stream>> {
-        let inputs = crate::mic::inputs();
-        let order = crate::mic::recording_order(
-            crate::mic::order().as_deref(),
-            crate::mic::choice().as_ref(),
-            &inputs,
-        );
-        let mut streams = Vec::new();
-        for input in &order {
-            let Some(device) = crate::mic::device(&input.id) else {
-                continue;
-            };
-            let track = if streams.is_empty() {
-                first.clone()
-            } else {
-                Track::default()
-            };
-            match Self::open_device(&device, track.clone()) {
-                Ok(stream) => {
-                    crate::capture::scrawl_log(format!(
-                        "Microphone {} of {}: {}",
-                        streams.len() + 1,
-                        order.len(),
-                        input.name
-                    ));
-                    if streams.is_empty() {
-                        *name
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            input.name.clone();
-                    } else {
-                        backups
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(Backup {
-                                name: input.name.clone(),
-                                samples: track.samples,
-                                error: track.error,
-                                first: track.first,
-                            });
-                    }
-                    streams.push(stream);
-                }
-                Err(e) => crate::capture::scrawl_log(format!(
-                    "Microphone: could not open {} ({e:#})",
-                    input.name
-                )),
-            }
+    fn join_worker(&mut self) {
+        if let Some(wake) = self.wake.take() {
+            let _ = wake.send(inputs::Wake::Stop);
         }
-        if streams.is_empty() {
-            streams.push(Self::open_stream(first)?);
-        }
-        Ok(streams)
-    }
-
-    /// The chosen microphone (`mic`), else the macOS default. A chosen device that is missing or
-    /// won't open never stops the recording.
-    fn open_stream(track: Track) -> Result<cpal::Stream> {
-        let choice = crate::mic::choice();
-        if let Some(choice) = &choice {
-            if let Some(device) = crate::mic::device(&choice.id) {
-                let input = crate::mic::Input {
-                    id: choice.id.clone(),
-                    name: device_name(&device).unwrap_or_else(|| choice.name.clone()),
-                };
-                crate::mic::note_pick(&crate::mic::Pick::Chosen(&input));
-                match Self::open_device(&device, track.clone()) {
-                    Ok(stream) => {
-                        crate::capture::scrawl_log(format!("Microphone: {}", input.name));
-                        return Ok(stream);
-                    }
-                    Err(e) => crate::capture::scrawl_log(format!(
-                        "Microphone: could not open {} ({e:#}); using the default",
-                        input.name
-                    )),
-                }
-            } else {
-                let default = cpal::default_host()
-                    .default_input_device()
-                    .and_then(|device| {
-                        Some(crate::mic::Input {
-                            id: device.id().ok()?.id().to_owned(),
-                            name: device_name(&device)?,
-                        })
-                    });
-                let inputs = crate::mic::Inputs {
-                    default: default.as_ref().map(|d| d.id.clone()),
-                    devices: default.into_iter().collect(),
-                    built_in: None,
-                };
-                crate::mic::note_pick(&crate::mic::Pick::new(Some(choice), &inputs));
-            }
-        }
-        let device = cpal::default_host()
-            .default_input_device()
-            .context("No microphone is available")?;
-        let stream = Self::open_device(&device, track)?;
-        crate::capture::scrawl_log(format!(
-            "Microphone: {} (default)",
-            device_name(&device).unwrap_or_default()
-        ));
-        Ok(stream)
-    }
-
-    fn open_device(device: &cpal::Device, track: Track) -> Result<cpal::Stream> {
-        let supported = device.default_input_config()?;
-        let config = supported.config();
-        crate::capture::scrawl_log(format!(
-            "Microphone: {} Hz, {} ch, {:?}",
-            config.sample_rate,
-            config.channels,
-            supported.sample_format()
-        ));
-        ensure!(
-            config.channels > 0 && config.sample_rate > 0,
-            "Invalid microphone format"
-        );
-        macro_rules! stream {
-            ($ty:ty) => {
-                input_stream::<$ty>(&device, config, track.clone())?
-            };
-        }
-        let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => stream!(f32),
-            cpal::SampleFormat::F64 => stream!(f64),
-            cpal::SampleFormat::I8 => stream!(i8),
-            cpal::SampleFormat::I16 => stream!(i16),
-            cpal::SampleFormat::I24 => stream!(cpal::I24),
-            cpal::SampleFormat::I32 => stream!(i32),
-            cpal::SampleFormat::I64 => stream!(i64),
-            cpal::SampleFormat::U8 => stream!(u8),
-            cpal::SampleFormat::U16 => stream!(u16),
-            cpal::SampleFormat::U24 => stream!(cpal::U24),
-            cpal::SampleFormat::U32 => stream!(u32),
-            cpal::SampleFormat::U64 => stream!(u64),
-            format => bail!("Unsupported microphone format: {format}"),
-        };
-        stream.play().context("Could not start microphone")?;
-        Ok(stream)
-    }
-
-    fn join_worker(&mut self) -> Result<()> {
-        self.stop_sender.take();
         if let Some(worker) = self.worker.take() {
-            worker
-                .join()
-                .map_err(|_| anyhow!("Microphone worker panicked"))??;
+            let _ = worker.join();
         }
-        Ok(())
     }
 
-    /// When the first input's first samples came, so another clock can line them up (`phone`).
+    /// Sample 0 of the recording, so another clock can line it up (`phone`).
     pub fn began(&self) -> Option<Instant> {
-        self.first.get().copied()
+        Some(self.start)
     }
 
     pub fn stop(mut self) -> Result<RecordedAudio> {
+        let stopped = Instant::now();
         self.stop_showing();
-        // Joining drops the stream and stops its callback before taking the buffer,
-        // including a stop requested while the device was still being initialized.
-        self.join_worker()?;
-        let error = self
-            .error
-            .lock()
-            .map_err(|_| anyhow!("Microphone error lock poisoned"))?
-            .take();
-        let samples_16k = std::mem::take(
-            &mut *self
-                .samples
-                .lock()
-                .map_err(|_| anyhow!("Microphone buffer lock poisoned"))?,
-        );
-        let (samples_16k, switched, backups_broke, tracks) = self.merge_backups(samples_16k);
+        // Joining closes the streams before their takes are read.
+        self.join_worker();
+        self.stop_watching();
+        let list = inputs::sorted(&self.takes);
+        ensure!(!list.is_empty(), "No microphone was available");
+        let sending_at_end = list.iter().any(|take| {
+            take.sounded_ago(self.start, stopped)
+                .is_some_and(|ago| ago < inputs::DEAD_AFTER)
+        });
+        let end = (stopped.saturating_duration_since(self.start).as_secs_f64()
+            * f64::from(SAMPLE_RATE)) as usize;
+        let takes: Vec<(String, Vec<f32>)> = list
+            .iter()
+            .map(|take| {
+                let samples = std::mem::take(
+                    &mut *take
+                        .samples
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                (take.name.clone(), samples)
+            })
+            .collect();
+        let (samples_16k, switched, tracks) = mixdown(takes, end);
         if switched.is_some() {
-            // The words heard live came from the first input alone.
+            // The words heard live came from the inputs as the capsule followed them.
             self.live.take();
         }
-        // An overload, or a device unplugged partway, keeps what was heard before it.
-        if let Some(error) = &error {
-            if samples_16k.is_empty() {
-                bail!("Microphone capture failed: {error}");
-            }
-            crate::capture::scrawl_log(format!("Microphone: {error}; keeping what it heard"));
-        }
-        let sound = Sound::of(&samples_16k, error.is_some() && backups_broke);
+        let sound = Sound::of(&samples_16k, !sending_at_end);
         let sample_count = samples_16k.len();
         let duration_ms = sample_count as u64 * 1_000 / SAMPLE_RATE as u64;
         let wav_bytes = encode_wav_16k(&samples_16k)?;
@@ -414,168 +225,77 @@ impl AudioRecorder {
         })
     }
 
-    /// The first input's samples merged with the backups' (`merge`), with what stood in, whether
-    /// every backup broke off too (true without backups), and each input's own track (none
-    /// without `backupMics`).
-    #[allow(clippy::type_complexity)]
-    fn merge_backups(
-        &self,
-        first: Vec<f32>,
-    ) -> (Vec<f32>, Option<String>, bool, Vec<(String, Vec<f32>)>) {
-        let backups = std::mem::take(
-            &mut *self
-                .backups
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        if backups.is_empty() {
-            let name = self
-                .name
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let tracks = if name.is_empty() {
-                Vec::new()
-            } else {
-                vec![(name, first.clone())]
-            };
-            return (first, None, true, tracks);
+    /// Takes the recording out of the capsule and stops the words' own transcription.
+    fn stop_showing(&mut self) {
+        if let Some(id) = self.shown.take() {
+            crate::live_audio::end(id);
         }
-        let start = self.first.get().copied();
-        let mut names = vec![
-            self.name
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-        ];
-        let mut takes = vec![first];
-        let mut all_broke = true;
-        for backup in backups {
-            let mut samples = std::mem::take(
-                &mut *backup
-                    .samples
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            if let Some(error) = backup
-                .error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-            {
-                crate::capture::scrawl_log(format!("Microphone {}: {error}", backup.name));
-            } else {
-                all_broke = false;
-            }
-            // Lined up with the first input by when each one's samples began.
-            let late_ms = match (start, backup.first.get()) {
-                (Some(a), Some(&b)) if b >= a => b.duration_since(a).as_secs_f64() * 1e3,
-                (Some(a), Some(&b)) => -a.duration_since(b).as_secs_f64() * 1e3,
-                _ => 0.0,
-            };
-            align(
-                &mut samples,
-                (late_ms * f64::from(SAMPLE_RATE) / 1e3) as i64,
-            );
-            takes.push(samples);
-            names.push(backup.name);
+        self.preview.take();
+    }
+
+    /// Stops watching, writing the spool one last time.
+    fn stop_watching(&mut self) {
+        if let Some((done, handle)) = self.watcher.take() {
+            done.store(true, std::sync::atomic::Ordering::Release);
+            let _ = handle.join();
         }
-        let (merged, chosen) = merge(&takes);
-        let tracks: Vec<(String, Vec<f32>)> = names.iter().cloned().zip(takes).collect();
-        let switched = chosen.iter().position(|&t| t != 0).map(|seg| {
-            let name = &names[chosen[seg]];
-            format!("used {name} from {}", clock(seg as u64 * 1_000))
-        });
-        crate::capture::scrawl_log(format!(
-            "Microphones: {} · {}",
-            names.join(", "),
-            switched.as_deref().unwrap_or("the first heard it all")
-        ));
-        (merged, switched, all_broke, tracks)
     }
 }
 
-/// An input whose samples were all exactly zero (or that sent none) for this long is dead to the
-/// capsule: AirPods the iPhone took, a muted interface.
-const DEAD_AFTER: Duration = Duration::from_millis(1_500);
+impl Drop for AudioRecorder {
+    fn drop(&mut self) {
+        self.stop_showing();
+        self.join_worker();
+        self.stop_watching();
+    }
+}
 
-/// Which of `heard` (when each input last sent a sample other than zero) the capsule shows: the
-/// first in the order that's alive, else the one it shows now.
-fn input_to_show(heard: &[Option<Instant>], now: Instant, showing: usize) -> usize {
-    heard
+/// The inputs' takes (preferred first, on one clock) as one track `end` samples long, with what
+/// stood in for the first ("used MacBook Pro Microphone from 0:42") and each input's own track.
+pub fn mixdown(
+    takes: Vec<(String, Vec<f32>)>,
+    end: usize,
+) -> (Vec<f32>, Option<String>, Vec<(String, Vec<f32>)>) {
+    let mut tracks = takes;
+    // Silence until the stop for an input that went away and never came back.
+    let end = tracks
         .iter()
-        .position(|at| at.is_some_and(|at| now.saturating_duration_since(at) < DEAD_AFTER))
-        .unwrap_or(showing)
+        .map(|(_, s)| s.len())
+        .max()
+        .unwrap_or(0)
+        .max(end);
+    for (_, samples) in &mut tracks {
+        samples.resize(end, 0.0);
+    }
+    if tracks.len() < 2 {
+        let merged = tracks.first().map(|(_, s)| s.clone()).unwrap_or_default();
+        return (merged, None, tracks);
+    }
+    let takes: Vec<Vec<f32>> = tracks.iter().map(|(_, s)| s.clone()).collect();
+    let (merged, chosen) = merge(&takes);
+    let switched = chosen.iter().position(|&t| t != 0).map(|seg| {
+        let name = &tracks[chosen[seg]].0;
+        format!("used {name} from {}", clock(seg as u64 * 1_000))
+    });
+    crate::capture::scrawl_log(format!(
+        "Microphones: {} · {}",
+        tracks
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        switched.as_deref().unwrap_or("the first heard it all")
+    ));
+    (merged, switched, tracks)
 }
 
-/// While recording with backups (`backupMics`), keeps the capsule's waveform on the first input
-/// that's sending sound, so AirPods taken by the iPhone don't look like nothing is recording when
-/// the Mac's microphone still is. Returns the flag that stops it.
-fn follow_the_input_that_hears(
-    first: Arc<Mutex<Vec<f32>>>,
-    backups: Arc<Mutex<Vec<Backup>>>,
-    caption: Option<Arc<Mutex<crate::live_audio::Caption>>>,
-    shown: Arc<Mutex<u64>>,
-) -> Arc<std::sync::atomic::AtomicBool> {
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = Arc::clone(&done);
-    let _ = std::thread::Builder::new()
-        .name("scrawl-audio-follow".into())
-        .spawn(move || {
-            let started = Instant::now();
-            let mut read: Vec<usize> = Vec::new();
-            let mut heard: Vec<Option<Instant>> = Vec::new();
-            let mut showing = 0;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(250));
-                let now = Instant::now();
-                let mut inputs = vec![Arc::clone(&first)];
-                inputs.extend(
-                    backups
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .iter()
-                        .map(|backup| Arc::clone(&backup.samples)),
-                );
-                read.resize(inputs.len(), 0);
-                heard.resize(inputs.len(), Some(started));
-                for (i, input) in inputs.iter().enumerate() {
-                    let samples = input
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if samples
-                        .get(read[i]..)
-                        .is_some_and(|fresh| fresh.iter().any(|s| *s != 0.0))
-                    {
-                        heard[i] = Some(now);
-                    }
-                    read[i] = samples.len();
-                }
-                let next = input_to_show(&heard, now, showing);
-                if next != showing {
-                    let mut id = shown
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    crate::live_audio::end(*id);
-                    *id = crate::live_audio::begin(Arc::clone(&inputs[next]), caption.clone());
-                    crate::capture::scrawl_log(format!(
-                        "Live audio: showing input {} of {}",
-                        next + 1,
-                        inputs.len()
-                    ));
-                    showing = next;
-                }
-            }
-        });
-    done
-}
-
-/// The input samples a stream fills, with its error and when its first samples came.
-#[derive(Clone, Default)]
-struct Track {
-    samples: Arc<Mutex<Vec<f32>>>,
-    error: Arc<Mutex<Option<String>>>,
-    first: Arc<OnceLock<Instant>>,
+/// A 50 ms window's level in dBFS, `None` for digital silence.
+fn level(window: &[f32]) -> Option<f32> {
+    if window.iter().all(|x| x.abs() < DEAD) {
+        return None;
+    }
+    let rms = (window.iter().map(|x| x * x).sum::<f32>() / window.len() as f32).sqrt();
+    Some(20.0 * rms.max(1e-9).log10())
 }
 
 /// Shifts `samples` later by `late` samples (silence before), or earlier when negative.
@@ -598,7 +318,7 @@ const SPEECH_WINDOWS: usize = 3;
 /// A switch between inputs fades across 10 ms.
 const FADE: usize = SAMPLE_RATE as usize / 100;
 
-/// One track from inputs recorded at once (`backupMics`), lined up and the preferred first: each
+/// One track from inputs recorded at once, lined up and the preferred first: each
 /// second comes from the first input that hears speech in it, so the preferred one whenever it
 /// hears you. A second nobody speaks in stays with the input before it while that one still has
 /// sound. Returns the track and which input each second came from.
@@ -607,17 +327,7 @@ pub fn merge(takes: &[Vec<f32>]) -> (Vec<f32>, Vec<usize>) {
     // Each input's level per window; `None` where it sent nothing (or digital silence).
     let levels: Vec<Vec<Option<f32>>> = takes
         .iter()
-        .map(|take| {
-            take.chunks(WINDOW)
-                .map(|w| {
-                    if w.iter().all(|x| x.abs() < DEAD) {
-                        return None;
-                    }
-                    let rms = (w.iter().map(|x| x * x).sum::<f32>() / w.len() as f32).sqrt();
-                    Some(20.0 * rms.max(1e-9).log10())
-                })
-                .collect()
-        })
+        .map(|take| take.chunks(WINDOW).map(level).collect())
         .collect();
     // Its quiet: the level a fifth of its windows are under.
     let quiet: Vec<Option<f32>> = levels
@@ -674,91 +384,6 @@ pub fn merge(takes: &[Vec<f32>]) -> (Vec<f32>, Vec<usize>) {
         }
     }
     (merged, chosen)
-}
-
-impl AudioRecorder {
-    /// Takes the recording out of the capsule and stops the words' own transcription.
-    fn stop_showing(&mut self) {
-        if let Some(following) = self.following.take() {
-            following.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        if let Some(id) = self.shown.take() {
-            crate::live_audio::end(*id.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        }
-        self.preview.take();
-    }
-}
-
-impl Drop for AudioRecorder {
-    fn drop(&mut self) {
-        self.stop_showing();
-        let _ = self.join_worker();
-    }
-}
-
-fn device_name(device: &cpal::Device) -> Option<String> {
-    Some(device.description().ok()?.name().to_owned())
-}
-
-fn input_stream<T>(
-    device: &cpal::Device,
-    config: cpal::StreamConfig,
-    track: Track,
-) -> Result<cpal::Stream>
-where
-    T: cpal::SizedSample,
-    f32: cpal::FromSample<T>,
-{
-    let Track {
-        samples,
-        error,
-        first,
-    } = track;
-    let channels = usize::from(config.channels);
-    let rate = config.sample_rate;
-    let mut phase = 0_u32;
-    let mut sum = 0.0_f64;
-    Ok(device.build_input_stream::<T, _, _>(
-        config,
-        move |data, _| {
-            first.get_or_init(Instant::now);
-            let Ok(mut output) = samples.lock() else {
-                return;
-            };
-            for frame in data.chunks_exact(channels) {
-                let mono = frame
-                    .iter()
-                    .map(|sample| sample.to_sample::<f32>() as f64)
-                    .sum::<f64>()
-                    / channels as f64;
-                let mono = if mono.is_finite() { mono } else { 0.0 };
-                // Area averaging gives a continuous-phase downmix/decimator,
-                // including non-integer ratios such as 44.1 kHz -> 16 kHz.
-                let mut remaining = SAMPLE_RATE;
-                while remaining > 0 {
-                    let weight = remaining.min(rate - phase);
-                    sum += mono * weight as f64;
-                    phase += weight;
-                    remaining -= weight;
-                    if phase == rate {
-                        output.push((sum / rate as f64) as f32);
-                        phase = 0;
-                        sum = 0.0;
-                    }
-                }
-            }
-        },
-        move |err| {
-            // A buffer under- or overrun drops a few samples; the recording goes on.
-            if err.kind() == cpal::ErrorKind::Xrun {
-                return;
-            }
-            if let Ok(mut error) = error.lock() {
-                *error = Some(err.to_string());
-            }
-        },
-        None,
-    )?)
 }
 
 /// Reads a 16 kHz mono WAV (as written by `scrawl-helper audio`) back into a recording.
@@ -890,45 +515,6 @@ pub fn encode_wav_16k(samples_16k: &[f32]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn stop_joins_worker_before_reading_its_last_samples() {
-        let samples = Arc::new(Mutex::new(Vec::new()));
-        let output = Arc::clone(&samples);
-        let (stop_sender, stop_receiver) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            // Model a final callback flushed while the worker drops its stream.
-            assert!(matches!(
-                stop_receiver.recv_timeout(Duration::from_secs(2)),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
-            ));
-            output.lock().unwrap().extend([0.1, 0.2, 0.3]);
-            Ok(())
-        });
-        let audio = AudioRecorder {
-            worker: Some(worker),
-            stop_sender: Some(stop_sender),
-            samples,
-            error: Arc::new(Mutex::new(None)),
-            first: Default::default(),
-            name: Default::default(),
-            backups: Default::default(),
-            live: None,
-            preview: None,
-            shown: None,
-            following: None,
-        }
-        .stop()
-        .unwrap();
-        assert_eq!(audio.sample_count, 3);
-        assert_eq!(
-            hound::WavReader::new(Cursor::new(audio.wav_bytes))
-                .unwrap()
-                .duration(),
-            3
-        );
-    }
 
     #[test]
     fn sound_tells_a_dead_or_silent_input_from_a_quiet_room() {
@@ -977,20 +563,6 @@ mod tests {
                 }
             })
             .collect()
-    }
-
-    #[test]
-    fn the_capsule_shows_the_first_input_still_sending_sound() {
-        let now = Instant::now() + Duration::from_secs(10);
-        let ago = |ms| Some(now - Duration::from_millis(ms));
-        assert_eq!(input_to_show(&[ago(100), ago(100)], now, 0), 0);
-        // AirPods taken by the iPhone: the first sends zeros, so the Mac's microphone shows.
-        assert_eq!(input_to_show(&[ago(3_000), ago(100)], now, 0), 1);
-        // Back as soon as the first sends sound again.
-        assert_eq!(input_to_show(&[ago(100), ago(100)], now, 1), 0);
-        // Nothing sending: it stays, and the red line says so.
-        assert_eq!(input_to_show(&[ago(3_000), ago(3_000)], now, 1), 1);
-        assert_eq!(input_to_show(&[None, ago(100)], now, 0), 1);
     }
 
     #[test]
@@ -1044,46 +616,23 @@ mod tests {
     }
 
     #[test]
-    fn a_device_lost_partway_keeps_what_it_heard() {
-        let recorder = |samples: Vec<f32>| AudioRecorder {
-            worker: None,
-            stop_sender: None,
-            samples: Arc::new(Mutex::new(samples)),
-            error: Arc::new(Mutex::new(Some("Device disconnected".into()))),
-            first: Default::default(),
-            name: Default::default(),
-            backups: Default::default(),
-            live: None,
-            preview: None,
-            shown: None,
-            following: None,
-        };
-        assert_eq!(recorder(vec![0.1; 160]).stop().unwrap().sample_count, 160);
-        assert!(recorder(Vec::new()).stop().is_err());
-    }
-
-    #[test]
-    fn stop_propagates_background_initialization_failure() {
-        let recorder = AudioRecorder {
-            worker: Some(std::thread::spawn(|| bail!("device unavailable"))),
-            stop_sender: None,
-            samples: Arc::new(Mutex::new(Vec::new())),
-            error: Arc::new(Mutex::new(None)),
-            first: Default::default(),
-            name: Default::default(),
-            backups: Default::default(),
-            live: None,
-            preview: None,
-            shown: None,
-            following: None,
-        };
-        assert!(
-            recorder
-                .stop()
-                .unwrap_err()
-                .to_string()
-                .contains("device unavailable")
+    fn the_mixdown_runs_to_the_stop_and_keeps_every_input() {
+        let second = SAMPLE_RATE as usize;
+        let talk = |s: usize| s % 3 != 2;
+        // AirPods gone 3 s in and never back; the Mac's microphone runs to the stop.
+        let airpods = input(3, 0.0005, talk);
+        let mac = input(6, 0.003, talk);
+        let (merged, switched, tracks) = mixdown(
+            vec![("AirPods".into(), airpods), ("MacBook".into(), mac)],
+            6 * second + 100,
         );
+        assert_eq!(merged.len(), 6 * second + 100);
+        assert_eq!(switched.as_deref(), Some("used MacBook from 0:03"));
+        assert!(tracks.iter().all(|(_, t)| t.len() == merged.len()));
+        // One input alone: itself, to the stop.
+        let (merged, switched, tracks) = mixdown(vec![("MacBook".into(), vec![0.1; 10])], 20);
+        assert_eq!((merged.len(), switched, tracks.len()), (20, None, 1));
+        assert!(mixdown(Vec::new(), 0).0.is_empty());
     }
 
     #[test]

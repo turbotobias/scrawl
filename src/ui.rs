@@ -3112,7 +3112,7 @@ impl ScrawlCoordinator {
         });
         start_metric("metal_open_ms", stage);
         let stage = Instant::now();
-        let audio_recorder = AudioRecorder::start().ok();
+        let audio_recorder = AudioRecorder::start_in(&bundle_dir).ok();
         start_metric("audio_start_ms", stage);
         let stage = Instant::now();
         let screen_session = ScreenCaptureSession::start(
@@ -3502,7 +3502,7 @@ impl ScrawlCoordinator {
                     coord.completed_dir = None;
                     // Said where "Copied" goes, so a capture with a dead microphone is noticed
                     // now; a destination's "Sending to…" replaces it.
-                    // A backup microphone that stood in (`backupMics`) is said the same way.
+                    // A backup microphone that stood in is said the same way.
                     if let Some(warning) = sound.warning().or(switched) {
                         scrawl_log(format!("finish: {warning}"));
                         coord.completed_note = Some(format!("Copied · {warning}"));

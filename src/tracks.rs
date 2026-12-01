@@ -1,4 +1,4 @@
-//! Every microphone a capture recorded from (`backupMics`), kept beside the mixed `audio.wav` so
+//! Every microphone a capture recorded from, kept beside the mixed `audio.wav` so
 //! a wrong pick can be undone. `tracks/` holds `mixed.wav` (best of each second, what the capture
 //! used first), one WAV per input on the bundle's clock, and `tracks.json` naming them and the one
 //! in use. `scrawl audio <bundle>` lists them and `--use <n|name>` switches: `audio.wav` becomes

@@ -166,8 +166,16 @@ fn mic_list() {
     let choice = mic::choice();
     let pick = mic::Pick::new(choice.as_ref(), &inputs);
     let using = pick.device().map(|d| d.id.clone());
+    let kinds = mic::kinds();
     for input in &inputs.devices {
         let mut tags = Vec::new();
+        match kinds.get(&input.id) {
+            Some(mic::Kind::BuiltIn) => tags.push("built-in"),
+            Some(mic::Kind::Bluetooth) => tags.push("bluetooth"),
+            Some(mic::Kind::Continuity) => tags.push("iphone"),
+            Some(mic::Kind::Wired) => tags.push("wired"),
+            _ => {}
+        }
         if inputs.default.as_deref() == Some(input.id.as_str()) {
             tags.push("default");
         }
@@ -1378,6 +1386,8 @@ pub fn build_bundle_from_parts(
             })?;
         }
     }
+    // Built: the narration kept on disk while recording (`audio::SPOOL`) has done its job.
+    let _ = std::fs::remove_dir_all(bundle_dir.join(crate::audio::SPOOL));
 
     let finished = std::time::Instant::now();
     let select_ms = (select_only_at - started).as_millis() as u64;
@@ -1774,7 +1784,7 @@ fn main() -> Result<()> {
             std::fs::create_dir_all(&bundle_dir)?;
             let video_path = bundle_dir.join("recording.mp4");
             let playback = playback::Guard::start();
-            let audio = AudioRecorder::start().ok();
+            let audio = AudioRecorder::start_in(&bundle_dir).ok();
             let session = ScreenCaptureSession::start(
                 target.clone(),
                 Some(video_path),

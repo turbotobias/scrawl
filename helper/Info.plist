@@ -6,6 +6,8 @@
   <string>dev.kitlangton.scrawl.helper</string>
   <key>CFBundleName</key>
   <string>Scrawl Helper</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Scrawl brings your AirPods back to this Mac when another device takes them during a recording.</string>
   <key>NSCameraUsageDescription</key>
   <string>Scrawl mirrors and records a cabled iPhone's screen.</string>
   <key>NSMicrophoneUsageDescription</key>

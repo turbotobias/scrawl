@@ -3,10 +3,10 @@
 //! the CoreAudio device UID, which is also `AVCaptureDevice.uniqueID`; the name is kept only to
 //! say which device is missing. A chosen device that isn't connected falls back to the default.
 //!
-//! With the `backupMics` experiment a capture records from several inputs at once
-//! (`recording_order`): `"microphones": [{"id", "name"}, …]` in priority order, where the id
+//! A capture records from several inputs at once (`capture_inputs`, kept going by
+//! `audio::AudioRecorder`): `"microphones": [{"id", "name"}, …]` in priority order, where the id
 //! `"default"` is whichever input macOS has as its default then. Without that key it's the chosen
-//! input (or the default) and then the built-in microphone.
+//! input (or the default). The Mac's own microphone always records too.
 
 use serde::{Deserialize, Serialize};
 
@@ -157,6 +157,84 @@ pub const SYSTEM_DEFAULT: &str = "default";
 /// The most inputs a capture records from at once.
 pub const MOST_AT_ONCE: usize = 3;
 
+/// What an input is, as far as staying with the Mac goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The Mac's own microphone: nothing can take it.
+    BuiltIn,
+    /// USB, Thunderbolt, a display's: there until unplugged.
+    Wired,
+    /// AirPods and other headsets: another device can take them at any moment.
+    Bluetooth,
+    /// An iPhone's microphone over Continuity: the phone being recorded, more often than not.
+    Continuity,
+    /// Virtual, aggregate, AirPlay, unknown.
+    Other,
+}
+
+/// Each connected device's kind, by UID.
+pub fn kinds() -> std::collections::HashMap<String, Kind> {
+    #[cfg(target_os = "macos")]
+    {
+        transport::all()
+            .into_iter()
+            .map(|(uid, transport)| (uid, transport::kind(transport)))
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::collections::HashMap::new()
+    }
+}
+
+/// A Bluetooth input's device address, from its CoreAudio UID (`34-0E-22-4C-E5-1C:input`).
+pub fn bluetooth_address(id: &str) -> Option<String> {
+    let address = id.split(':').next()?;
+    let parts: Vec<&str> = address.split('-').collect();
+    (parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok()))
+    .then(|| parts.join(":"))
+}
+
+/// What a capture records from right now, first the one it prefers: `recording_order` (only its
+/// first with `all` off), never an iPhone's microphone unless it was named, and always the Mac's
+/// own microphone as well, since nothing can take it. Asked again whenever an input comes or goes,
+/// so AirPods that come back, or turn up partway, are recorded from then on.
+pub fn capture_inputs(
+    saved: Option<&[Choice]>,
+    choice: Option<&Choice>,
+    inputs: &Inputs,
+    kinds: &std::collections::HashMap<String, Kind>,
+    all: bool,
+) -> Vec<Input> {
+    let named = |id: &str| {
+        saved.is_some_and(|order| order.iter().any(|c| c.id == id))
+            || choice.is_some_and(|c| c.id == id)
+    };
+    let mut order = recording_order(saved, choice, inputs);
+    order.retain(|input| kinds.get(&input.id) != Some(&Kind::Continuity) || named(&input.id));
+    if !all {
+        order.truncate(1);
+    }
+    let built_in = inputs.built_in.as_deref().and_then(|id| inputs.find(id));
+    if let Some(built_in) = built_in
+        && !order.iter().any(|input| input.id == built_in.id)
+    {
+        order.push(built_in.clone());
+    }
+    if order.is_empty()
+        && let Some(any) = inputs
+            .devices
+            .iter()
+            .find(|d| matches!(kinds.get(&d.id), Some(Kind::Wired | Kind::Bluetooth) | None))
+    {
+        order.push(any.clone());
+    }
+    order
+}
+
 /// The saved order (`microphones`), if any.
 pub fn order() -> Option<Vec<Choice>> {
     order_in(&crate::handoff::default_config_path())
@@ -199,7 +277,7 @@ pub fn effective_order(
     std::iter::once(first).chain(built_in).collect()
 }
 
-/// What a capture records from (`backupMics`), first the one it prefers: `effective_order`'s
+/// The inputs a capture prefers, first the one it prefers most: `effective_order`'s
 /// inputs that are connected, each once (the default counts as the device it is), at most
 /// `MOST_AT_ONCE`. A chosen input that isn't connected gives way to the default, as `Pick` does.
 pub fn recording_order(
@@ -270,23 +348,6 @@ pub fn device(id: &str) -> Option<cpal::Device> {
         .input_devices()
         .ok()?
         .find(|device| device.id().is_ok_and(|d| d.id() == id))
-}
-
-/// Logs a missing chosen device once, until it's back or another goes missing.
-pub fn note_pick(pick: &Pick) {
-    static WARNED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-    let mut warned = WARNED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match (pick, pick.note()) {
-        (Pick::Missing { wanted, .. }, Some(note)) => {
-            if warned.as_deref() != Some(wanted.id.as_str()) {
-                crate::capture::scrawl_log(format!("Microphone: {note}"));
-                *warned = Some(wanted.id.clone());
-            }
-        }
-        _ => *warned = None,
-    }
 }
 
 /// Calls `changed` on its own thread once at the start, then whenever an input device is plugged
@@ -464,6 +525,15 @@ mod transport {
 
     /// The UIDs of every built-in audio device (its speakers too).
     pub fn built_in() -> Vec<String> {
+        all()
+            .into_iter()
+            .filter(|(_, transport)| *transport == BUILT_IN)
+            .map(|(uid, _)| uid)
+            .collect()
+    }
+
+    /// Every audio device's UID and CoreAudio transport type.
+    pub fn all() -> Vec<(String, u32)> {
         use core_foundation::base::TCFType;
         use core_foundation::string::{CFString, CFStringRef};
         let mut size = 0_u32;
@@ -497,7 +567,7 @@ mod transport {
         }
         ids.truncate(size as usize / 4);
         ids.into_iter()
-            .filter(|&id| {
+            .filter_map(|id| {
                 let mut transport = 0_u32;
                 let mut size = 4_u32;
                 // SAFETY: a u32 out value of 4 bytes.
@@ -511,9 +581,9 @@ mod transport {
                         (&raw mut transport).cast(),
                     )
                 };
-                status == 0 && transport == BUILT_IN
+                Some(id).zip((status == 0).then_some(transport))
             })
-            .filter_map(|id| {
+            .filter_map(|(id, transport)| {
                 let mut uid: CFStringRef = std::ptr::null();
                 let mut size = std::mem::size_of::<CFStringRef>() as u32;
                 // SAFETY: a CFStringRef out value, returned under the create rule.
@@ -527,10 +597,23 @@ mod transport {
                         (&raw mut uid).cast(),
                     )
                 };
-                (status == 0 && !uid.is_null())
-                    .then(|| unsafe { CFString::wrap_under_create_rule(uid) }.to_string())
+                (status == 0 && !uid.is_null()).then(|| {
+                    let uid = unsafe { CFString::wrap_under_create_rule(uid) }.to_string();
+                    (uid, transport)
+                })
             })
             .collect()
+    }
+
+    /// What kind of input a transport type is.
+    pub fn kind(transport: u32) -> super::Kind {
+        match &transport.to_be_bytes() {
+            b"bltn" => super::Kind::BuiltIn,
+            b"blue" | b"blea" => super::Kind::Bluetooth,
+            b"ccwd" | b"ccwl" => super::Kind::Continuity,
+            b"usb " | b"thun" | b"pci " | b"1394" | b"hdmi" | b"dprt" => super::Kind::Wired,
+            _ => super::Kind::Other,
+        }
     }
 }
 
@@ -615,6 +698,77 @@ mod tests {
             ids(&recording_order(None, Some(&shure), &inputs)),
             ["usb-1"]
         );
+    }
+
+    #[test]
+    fn a_capture_always_records_the_macs_own_microphone_and_never_the_iphones_unasked() {
+        let mut inputs = inputs();
+        inputs
+            .devices
+            .push(input("34-0E-22-4C-E5-1C:input", "AirPods Pro"));
+        inputs
+            .devices
+            .push(input("E7FD", "Tobias’s iPhone Microphone"));
+        inputs.default = Some("34-0E-22-4C-E5-1C:input".into());
+        let kinds: std::collections::HashMap<String, Kind> = [
+            ("BuiltInMicrophoneDevice", Kind::BuiltIn),
+            ("usb-1", Kind::Wired),
+            ("34-0E-22-4C-E5-1C:input", Kind::Bluetooth),
+            ("E7FD", Kind::Continuity),
+        ]
+        .into_iter()
+        .map(|(id, kind)| (id.to_owned(), kind))
+        .collect();
+        let airpods_only = [Choice {
+            id: "34-0E-22-4C-E5-1C:input".into(),
+            name: "AirPods Pro".into(),
+        }];
+        // An order that leaves the built-in mic out still records it.
+        assert_eq!(
+            ids(&capture_inputs(
+                Some(&airpods_only),
+                None,
+                &inputs,
+                &kinds,
+                true
+            )),
+            ["34-0E-22-4C-E5-1C:input", "BuiltInMicrophoneDevice"]
+        );
+        // One input only: that one and the built-in mic.
+        let shure = Choice {
+            id: "usb-1".into(),
+            name: "Shure MV7".into(),
+        };
+        assert_eq!(
+            ids(&capture_inputs(None, Some(&shure), &inputs, &kinds, false)),
+            ["usb-1", "BuiltInMicrophoneDevice"]
+        );
+        // macOS made the iPhone the default: not recorded, unless it's named.
+        inputs.default = Some("E7FD".into());
+        assert_eq!(
+            ids(&capture_inputs(None, None, &inputs, &kinds, true)),
+            ["BuiltInMicrophoneDevice"]
+        );
+        let iphone = Choice {
+            id: "E7FD".into(),
+            name: "iPhone".into(),
+        };
+        assert_eq!(
+            ids(&capture_inputs(None, Some(&iphone), &inputs, &kinds, true)),
+            ["E7FD", "BuiltInMicrophoneDevice"]
+        );
+        // No built-in mic and nothing else wanted: any real input rather than none.
+        inputs.built_in = None;
+        inputs.devices.remove(0);
+        assert_eq!(
+            ids(&capture_inputs(None, None, &inputs, &kinds, true)),
+            ["usb-1"]
+        );
+        assert_eq!(
+            bluetooth_address("34-0E-22-4C-E5-1C:input").as_deref(),
+            Some("34:0E:22:4C:E5:1C")
+        );
+        assert_eq!(bluetooth_address("BuiltInMicrophoneDevice"), None);
     }
 
     #[test]

@@ -6,8 +6,10 @@
 //! again can't take every launch down with it.
 //!
 //! An iPhone capture whose app died before its bundle was built leaves the mirror's movie,
-//! `recording.mov` (the narration is its audio track). Once that has sat untouched for
-//! `ORPHAN_SETTLE` it is rebuilt from the movie alone (`phone::recover_movie`): no ink or clicks.
+//! `recording.mov` (its sound is the built-in microphone), and the narration every Mac input kept
+//! on disk as it recorded (`audio::SPOOL`). Once those have sat untouched for `ORPHAN_SETTLE` it is
+//! rebuilt from them (`phone::recover_movie`): no ink or clicks. A Screen capture whose app died
+//! while recording is rebuilt the same way from its video and that narration.
 //!
 //! Captures from before the journal (0.3.10 on Windows crashed the same way) left only
 //! `recording.mp4` and `audio.wav`. Once those have sat untouched for `ORPHAN_SETTLE` they are
@@ -84,13 +86,42 @@ pub fn read(bundle_dir: &Path) -> Result<Unfinished> {
     .with_context(|| format!("Invalid {}", path.display()))
 }
 
-/// A bundle with a Screen capture's video and audio and no journal: its build never ran. A phone
+/// The narration a recording kept on disk as it went (`audio::SPOOL`): its files, if any.
+fn spool_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir.join(crate::audio::SPOOL))
+        .map(|entries| entries.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default()
+}
+
+/// A bundle with a Screen capture's video and its audio (or the narration it kept on disk while
+/// recording) and no journal: its build never ran, or the app died recording. A phone
 /// recording's (`timeline.json`) is left to the phone, which sends it again.
 fn orphaned(dir: &Path) -> bool {
     dir.join(VIDEO).is_file()
-        && dir.join(AUDIO).is_file()
+        && (dir.join(AUDIO).is_file() || !spool_files(dir).is_empty())
         && !dir.join(UNFINISHED).exists()
         && !dir.join("timeline.json").exists()
+}
+
+/// The narration a recording kept on disk (`audio::SPOOL`), merged as its stop would have, written
+/// as the bundle's `audio.wav` and `tracks/`; with when it started (epoch ms).
+fn audio_from_spool(dir: &Path) -> Result<Option<(u64, crate::audio::RecordedAudio)>> {
+    let Some((started_at_ms, takes)) = crate::audio::read_spool(dir) else {
+        return Ok(None);
+    };
+    let (merged, switched, tracks) = crate::audio::mixdown(takes, 0);
+    let wav = crate::audio::encode_wav_16k(&merged)?;
+    std::fs::write(dir.join(AUDIO), &wav)?;
+    crate::tracks::write(dir, &merged, &tracks)?;
+    let mut audio = crate::audio::recorded_audio_from_wav(wav)?;
+    audio.switched = switched;
+    audio.tracks = tracks;
+    scrawl_log(format!(
+        "recover: {} s of narration from {} input(s) kept on disk",
+        audio.duration_ms / 1_000,
+        audio.tracks.len()
+    ));
+    Ok(Some((started_at_ms, audio)))
 }
 
 /// A bundle with only an iPhone mirror's movie: the app died before building it. A ScrawlKit
@@ -124,14 +155,18 @@ pub fn pending(captures: &Path, now: SystemTime) -> Vec<PathBuf> {
         .filter(|dir| {
             dir.extension().is_some_and(|ext| ext == "scrawl")
                 && owed(dir)
-                && if orphaned(dir) {
-                    [dir.clone(), dir.join(VIDEO), dir.join(AUDIO)]
-                        .iter()
-                        .all(|path| untouched_for(path, now, ORPHAN_SETTLE))
-                } else if orphaned_phone(dir) {
-                    [dir.clone(), dir.join(PHONE_MOVIE)]
-                        .iter()
-                        .all(|path| untouched_for(path, now, ORPHAN_SETTLE))
+                && if orphaned(dir) || orphaned_phone(dir) {
+                    // Nothing in it changed for a while: not a recording still going.
+                    [
+                        dir.clone(),
+                        dir.join(VIDEO),
+                        dir.join(AUDIO),
+                        dir.join(PHONE_MOVIE),
+                    ]
+                    .into_iter()
+                    .filter(|path| path.exists())
+                    .chain(spool_files(dir))
+                    .all(|path| untouched_for(&path, now, ORPHAN_SETTLE))
                 } else {
                     untouched_for(&dir.join(UNFINISHED), now, SETTLE)
                 }
@@ -204,6 +239,9 @@ pub fn rebuild(dir: &Path, media: &Media) -> Result<String> {
         read(dir)
             .and_then(|unfinished| crate::rebuild_screen_bundle_with(dir, unfinished, None, media))
     } else if orphaned(dir) {
+        if !dir.join(AUDIO).is_file() {
+            audio_from_spool(dir)?;
+        }
         let probe = (media.probe)(&dir.join(VIDEO));
         let audio_ms = std::fs::read(dir.join(AUDIO))
             .ok()
@@ -218,7 +256,18 @@ pub fn rebuild(dir: &Path, media: &Media) -> Result<String> {
             )
         })
     } else if orphaned_phone(dir) {
-        crate::phone::recover_movie(dir, &dir.join(PHONE_MOVIE)).map(|(_, _, summary)| summary)
+        let movie = dir.join(PHONE_MOVIE);
+        // The movie's first frame is about when its file was made.
+        let movie_ms = std::fs::metadata(&movie)
+            .and_then(|m| m.created())
+            .ok()
+            .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|at| at.as_millis() as i64);
+        let narration = audio_from_spool(dir)?.map(|(started, audio)| crate::phone::Narration {
+            late_ms: movie_ms.map_or(0, |movie| started as i64 - movie),
+            audio,
+        });
+        crate::phone::recover_movie(dir, &movie, narration).map(|(_, _, summary)| summary)
     } else {
         Err(anyhow::anyhow!(
             "{} has neither {UNFINISHED}, {VIDEO} and {AUDIO}, nor {PHONE_MOVIE}",

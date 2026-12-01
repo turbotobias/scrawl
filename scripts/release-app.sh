@@ -65,6 +65,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<PLIST
   <true/>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Scrawl captures your screen to build annotated agent bundles.</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Scrawl brings your AirPods back to this Mac when another device takes them during a recording.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Scrawl records your voice to align transcripts with keyframes.</string>
   <key>NSCameraUsageDescription</key>

@@ -1,7 +1,7 @@
 // scrawl-helper: the parts of Scrawl that need Swift-only Apple frameworks.
 //
 //   scrawl-helper devices                               cabled iPhones/iPads (USB registry) as JSON
-//   scrawl-helper mirror --out FILE.mov [--device ID] [--microphone UID --microphone-name NAME]
+//   scrawl-helper mirror --out FILE.mov [--device ID] [--microphone UID --microphone-name NAME | --no-microphone]
 //                                                       live mirror window + native recording (JSON lines)
 //   scrawl-helper transcribe FILE [--locale ID]          SpeechAnalyzer transcript with word timings
 //   scrawl-helper transcribe-stream [--locale ID] [--volatile [--fast]]   the same while recording: PCM on stdin, JSON lines (LiveTranscribe.swift)
@@ -12,6 +12,7 @@
 //   scrawl-helper shrink MOVIE --out FILE.mov [--max-edge PX] [--bitrate BPS]   HEVC copy, same timeline
 //   scrawl-helper export PLAN.json                      shareable .mp4: crop/camera, burned-in ink, audio (Export.swift)
 //   scrawl-helper permissions                           what Scrawl has been granted, as JSON
+//   scrawl-helper bluetooth-connect ADDRESS              bring a headset another device took back to this Mac (Bluetooth.swift)
 //   scrawl-helper sck-probe [--watch SECONDS]           can this process capture with ScreenCaptureKit (ScreenProbe.swift)
 //   scrawl-helper permission-panel --permission P [--from X,Y,W,H]   drag-to-allow card (PermissionPanel.swift)
 //   scrawl-helper onboarding [--shortcut L] [--render DIR]   the welcome window (Onboarding.swift)
@@ -114,8 +115,12 @@ case "mirror":
   if !preview && out == nil { fail("mirror needs --out FILE.mov or --preview") }
   Mirror.run(
     output: out, previewOnly: preview, hiddenPreview: hidden, deviceID: option("--device", in: arguments),
-    microphone: option("--microphone", in: arguments).map { ($0, option("--microphone-name", in: arguments) ?? $0) }
+    microphone: option("--microphone", in: arguments).map { ($0, option("--microphone-name", in: arguments) ?? $0) },
+    withoutMicrophone: arguments.contains("--no-microphone")
   )
+case "bluetooth-connect":
+  guard arguments.count >= 2 else { fail("bluetooth-connect needs an address (34:0E:22:4C:E5:1C)") }
+  emit(Bluetooth.connect(address: arguments[1]))
 case "transcribe":
   guard arguments.count >= 2 else { fail("transcribe needs a file") }
   runAsync { emit(try await Transcriber.transcribe(URL(filePath: arguments[1]), preferred: option("--locale", in: arguments))) }
@@ -171,5 +176,5 @@ case "qr":
   }
   emit(["qr": qr])
 default:
-  fail("usage: scrawl-helper devices|mirror|transcribe|transcribe-stream|speech-model|frames|audio|probe|export|shrink|permission-panel|permissions|sck-probe|onboarding|settings|qr …")
+  fail("usage: scrawl-helper devices|mirror|bluetooth-connect|transcribe|transcribe-stream|speech-model|frames|audio|probe|export|shrink|permission-panel|permissions|sck-probe|onboarding|settings|qr …")
 }

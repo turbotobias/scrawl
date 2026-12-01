@@ -70,8 +70,7 @@ Then turn the new parts on in `~/.config/scrawl/config.json`:
   "experiments": {
     "rememberSelection": true,
     "showTarget": true,
-    "shapeTools": true,
-    "backupMics": true
+    "shapeTools": true
   }
 }
 ```
@@ -281,19 +280,21 @@ records from the default instead and says so under the popup (and once in the lo
 meter runs only while the Recording pane is on screen and Microphone is allowed. Cabled-iPhone
 narration uses the same microphone.
 
-**Backup microphones** (experiment `backupMics`) replace the popup with an order of inputs that
-all record at once, so headphones that hop to the iPhone partway, or the wrong input in focus,
-don't lose what you said. Each second of `audio.wav` comes from the first input in the order that
-hears speech in it (the first, whenever it hears you), and the capsule says **Copied · used
-MacBook Pro Microphone from 0:42** when a backup stood in. Move an input up or down, remove it, or
-add another (System default included); without an order of your own it's the chosen input, then
-the Mac's built-in microphone. It's saved as `"microphones": [{"id", "name"}, …]`. At most three
-record at once; a Bluetooth headset's microphone switches it to call quality while it records.
-iPhone captures use the order too: the Mac's inputs record the narration, and the mirror's movie
-records the first of them as one more backup. Every input's own track is kept, so when the mix
-picked wrong, **Audio of Last Capture** in the menu (or `scrawl audio <bundle> --use <n>`) makes one
-of them the capture's audio, transcribes it again and copies the capture again. While recording,
-the waveform follows the first input that's sending sound.
+**Backup microphones** replace the popup with an order of inputs that all record at once, the
+Mac's own microphone always among them, so headphones that hop to the iPhone partway, or the wrong
+input in focus, don't lose what you said. Each second of `audio.wav` comes from the first input in
+the order that hears speech in it (the first, whenever it hears you), and the capsule says
+**Copied · used MacBook Pro Microphone from 0:42** when a backup stood in. An input that goes away
+records again as soon as it's back, AirPods the iPhone takes mid-recording are asked back to the
+Mac (a few times at most, never a tug of war), every input stays on the recording's clock, and the
+narration is written into the bundle as it records, so even a crash keeps it. Move an input up or
+down, remove it, or add another (System default included); without an order of your own it's the
+chosen input. It's saved as `"microphones": [{"id", "name"}, …]`. A Bluetooth headset's microphone
+switches it to call quality while it records. iPhone captures use the order too, and the mirror's
+movie records the Mac's own microphone, which nothing can take. Every input's own track is kept,
+so when the mix picked wrong, **Audio of Last Capture** in the menu (or
+`scrawl audio <bundle> --use <n>`) makes one of them the capture's audio, transcribes it again and
+copies the capture again. While recording, the waveform shows the input the recording will use.
 
 **Show live audio while recording** (off by default, `"liveAudio": true`) puts a waveform beside
 the timer while you record, so you can see the microphone is hearing you: dim dots are silence,
