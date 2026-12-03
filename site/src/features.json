@@ -527,7 +527,7 @@
       "status": "main",
       "platforms": ["mac"],
       "added": "2026-12-03",
-      "note": "Everyday English words are never rewritten. scrawl vocab lists, adds and removes names.",
+      "note": "Changes nothing until you approve a name (suggestions are never used), so a transcript stays as before by default. Everyday English words are never rewritten. scrawl vocab lists, adds and removes names.",
       "docs": ["README.md#your-names-vocabulary", "docs/keyframes-and-text.md", "docs/onboarding-and-settings.md"]
     },
     {
