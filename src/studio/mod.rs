@@ -171,6 +171,9 @@ pub struct Settings {
     pub follow: Follow,
     /// Follow dead zone, as a fraction of the view.
     pub dead_zone: f32,
+    /// Seconds the camera moves before the pointer leaves for where it's going, and a zoom
+    /// starts before its activity.
+    pub anticipation: f32,
     /// Seconds a zoom holds after the last activity.
     pub hold: f32,
     /// Zoom toward clicks, drags and marks on its own.
@@ -186,8 +189,9 @@ impl Default for Settings {
         Self {
             zoom: 1.8,
             smoothness: 0.9,
-            follow: Follow::DeadZone,
+            follow: Follow::Ahead,
             dead_zone: 0.22,
+            anticipation: 0.3,
             hold: 2.5,
             auto_zoom: true,
             zoom_out_on_scroll: true,
@@ -206,8 +210,8 @@ impl Settings {
             duration_s: f64::from(self.smoothness.clamp(0.1, 4.0)),
             follow: self.follow,
             safe: self.dead_zone.clamp(0.0, 0.45),
+            lead_ms: (f64::from(self.anticipation.clamp(0.0, 2.0)) * 1_000.0) as u64,
             zoom_out_on_scroll: self.zoom_out_on_scroll,
-            ..Params::default()
         }
     }
 }

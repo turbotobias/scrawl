@@ -902,7 +902,7 @@
       "id": "studio",
       "group": "export",
       "name": "Studio",
-      "says": "Records the screen without the pointer and draws a smooth one back in; an editor sets the camera's zoom, smoothness and follow, moves or adds zooms, trims, frames it on a wallpaper and exports 16:9, 9:16 or square at 60 fps.",
+      "says": "Records the screen without the pointer and draws a smooth one back in; the camera is planned ahead, framing where the pointer goes before it gets there and holding still otherwise; an editor sets zoom, movement, anticipation and follow, moves or adds zooms, trims, frames it on a wallpaper and exports 16:9, 9:16 or square at 60 fps.",
       "status": "experiment:studio",
       "platforms": ["mac"],
       "added": "2026-12-04",

@@ -16,6 +16,10 @@
 //!   (ScreenDemon's `follow_axis`, 0.22 / scale), so small movements don't drift the view.
 //! - A zoom never starts while the cursor is travelling fast; it begins when the cursor arrives
 //!   (or at the activity itself), and the follow pauses during fast travel.
+//!
+//! `Follow::Ahead` (Studio's default) replaces the springs and the follow with a plan made from
+//! where the pointer goes: still while it stays in view, eased moves that start before it leaves
+//! for somewhere that isn't (`ahead`).
 
 use serde::{Deserialize, Serialize};
 
@@ -90,6 +94,10 @@ pub enum Follow {
     Center,
     /// Holds still on what the zoom was for.
     Still,
+    /// Planned from where the pointer is going, not where it was: holds still while what the
+    /// pointer goes to stays well inside the view, and moves to frame the next place it rests or
+    /// acts a little before it leaves (`ahead`).
+    Ahead,
 }
 
 /// The camera's behaviour; `Default` is what `scrawl export --zoom` has always done.
@@ -236,13 +244,23 @@ pub fn auto_zooms(input: &Input, params: &Params) -> Vec<Zoom> {
         } else {
             1.0
         };
+        // Planned ahead, the zoom starts early enough to have mostly arrived at the activity, and
+        // it frames where the pointer is going even while it travels there.
+        let ahead = params.follow == Follow::Ahead;
+        let lead = if ahead {
+            params.lead_ms + (params.duration_s * 500.0) as u64
+        } else {
+            params.lead_ms
+        };
         let mut start = if zoomable {
-            t0.saturating_sub(params.lead_ms)
+            t0.saturating_sub(lead)
         } else {
             t0
         };
-        // A zoom waits for the cursor to arrive, but never past the activity itself.
-        if let Some(&(_, arrives)) = travel.iter().find(|&&(a, b)| a <= start && start < b) {
+        // Otherwise a zoom waits for the cursor to arrive, but never past the activity itself.
+        if !ahead
+            && let Some(&(_, arrives)) = travel.iter().find(|&&(a, b)| a <= start && start < b)
+        {
             start = arrives.min(t0);
         }
         let release = end + params.hold_ms;
@@ -334,7 +352,28 @@ pub fn base_view(input: &Input) -> [f32; 2] {
     }
 }
 
+/// The view rectangle (capture space) for `x_view = k · x + o` per axis in crop space.
+fn view_rect(input: &Input, kx: f64, ky: f64, ox: f64, oy: f64) -> Rect {
+    let (cx, cy, cw, ch) = (
+        input.crop[0] as f64,
+        input.crop[1] as f64,
+        (input.crop[2] - input.crop[0]) as f64,
+        (input.crop[3] - input.crop[1]) as f64,
+    );
+    let (vx0, vy0) = (-ox / kx, -oy / ky);
+    let (vx1, vy1) = (vx0 + 1.0 / kx, vy0 + 1.0 / ky);
+    [
+        (cx + vx0 * cw) as f32,
+        (cy + vy0 * ch) as f32,
+        (cx + vx1 * cw) as f32,
+        (cy + vy1 * ch) as f32,
+    ]
+}
+
 fn dense(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
+    if params.follow == Follow::Ahead {
+        return ahead(input, params, zooms);
+    }
     let travel = fast_travel(input);
     let omega = 2.0 * std::f64::consts::PI / (1.2 * params.duration_s.max(0.05));
     let dt = STEP_MS / 1_000.0;
@@ -380,7 +419,7 @@ fn dense(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
             for axis in 0..2 {
                 let b = base[axis];
                 let margin = match (zoom, params.follow) {
-                    (Some(_), Follow::Still) => None,
+                    (Some(_), Follow::Still | Follow::Ahead) => None,
                     (Some(_), Follow::Center) => Some(0.0),
                     (Some(z), Follow::DeadZone) => Some(params.safe * b / z.scale),
                     (None, _) if b < 0.999 => Some(params.safe * b),
@@ -418,25 +457,392 @@ fn dense(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
             (s, vs, ox, vox, oy, voy) = (1.0, 0.0, tx, 0.0, ty, 0.0);
         }
         let (kx, ky) = (s / bw, s / bh);
-        let (cx, cy, cw, ch) = (
-            input.crop[0] as f64,
-            input.crop[1] as f64,
-            (input.crop[2] - input.crop[0]) as f64,
-            (input.crop[3] - input.crop[1]) as f64,
-        );
-        let (vx0, vy0) = (-ox / kx, -oy / ky);
-        let (vx1, vy1) = (vx0 + 1.0 / kx, vy0 + 1.0 / ky);
         rects.push(CameraKey {
             t_ms,
-            rect: [
-                (cx + vx0 * cw) as f32,
-                (cy + vy0 * ch) as f32,
-                (cx + vx1 * cw) as f32,
-                (cy + vy1 * ch) as f32,
-            ],
+            rect: view_rect(input, kx, ky, ox, oy),
         });
     }
     rects
+}
+
+/// A destination is framed well enough to stay put while it sits in this central part of the
+/// view (per axis, as a fraction of the view).
+const COMFORT: f32 = 0.7;
+/// Destinations framed together may spread over this much of the view.
+const GROUP_FIT: f32 = 0.85;
+/// Inside this much of the view a destination is in sight, if not comfortably.
+const VISIBLE: f32 = 0.9;
+/// A visit shorter than this to a destination in sight doesn't move the camera.
+const BRIEF_MS: u64 = 1_200;
+/// The pointer resting this long within `STOP_RADIUS` is somewhere it went.
+const DWELL_MS: u64 = 250;
+/// In crop heights.
+const STOP_RADIUS: f32 = 0.02;
+/// A pointer moving without stopping gets a destination this often, so a long slow move is
+/// framed ahead in steps rather than left to drift out of view.
+const WAYPOINT_MS: u64 = 900;
+/// Destinations this soon after one are framed with it while they fit.
+const GROUP_MS: u64 = 1_500;
+/// A move never starts this soon after the user acted where the camera is.
+const AFTER_ACTION_MS: u64 = 150;
+/// The pointer is looked at this often to find where it stops.
+const GRID_MS: u64 = 50;
+
+/// Somewhere the pointer goes: where it rests or acts, or a point along a long move. Crop space.
+#[derive(Clone, Copy, Debug)]
+struct Dest {
+    arrive: u64,
+    depart: u64,
+    rect: Rect,
+    /// When the user acted there (a click, drag or mark ended).
+    acted: Option<u64>,
+}
+
+fn crop_aspect(input: &Input) -> f32 {
+    let (cw, ch) = (input.crop[2] - input.crop[0], input.crop[3] - input.crop[1]);
+    (cw * input.aspect / ch.max(1e-6)).max(1e-6)
+}
+
+fn centre(r: Rect) -> [f32; 2] {
+    [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0]
+}
+
+/// How long the pointer stays near `at` from `from`, up to `BRIEF_MS`.
+fn stay(input: &Input, at: [f32; 2], from: u64) -> u64 {
+    let ca = crop_aspect(input);
+    (from..from + BRIEF_MS)
+        .step_by(GRID_MS as usize)
+        .find(|&t| {
+            cursor_at(input, t)
+                .is_some_and(|p| ((p[0] - at[0]) * ca).hypot(p[1] - at[1]) > 3.0 * STOP_RADIUS)
+        })
+        .map_or(BRIEF_MS, |t| t - from)
+}
+
+/// Where the pointer goes, in time order: its stops, the activity, and waypoints on long moves.
+fn destinations(input: &Input) -> Vec<Dest> {
+    let ca = crop_aspect(input);
+    let grid: Vec<(u64, [f32; 2])> = (0..=input.duration_ms / GRID_MS)
+        .filter_map(|k| cursor_at(input, k * GRID_MS).map(|p| (k * GRID_MS, p)))
+        .collect();
+    let mut stops: Vec<Dest> = Vec::new();
+    let mut i = 0;
+    while i < grid.len() {
+        let (t0, p0) = grid[i];
+        let (mut sum, mut n) = (p0, 1.0_f32);
+        let mut j = i + 1;
+        while let Some(&(_, p)) = grid.get(j) {
+            let mean = [sum[0] / n, sum[1] / n];
+            if ((p[0] - mean[0]) * ca).hypot(p[1] - mean[1]) > STOP_RADIUS {
+                break;
+            }
+            sum = [sum[0] + p[0], sum[1] + p[1]];
+            n += 1.0;
+            j += 1;
+        }
+        let t1 = grid[j - 1].0;
+        if t1 - t0 >= DWELL_MS {
+            let c = [sum[0] / n, sum[1] / n];
+            stops.push(Dest {
+                arrive: t0,
+                depart: t1,
+                rect: [c[0], c[1], c[0], c[1]],
+                acted: None,
+            });
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = stops.clone();
+    if let (Some(&(first, _)), Some(&(last, _))) = (grid.first(), grid.last()) {
+        let mut from = first;
+        let rests = stops.iter().map(|s| (s.arrive, s.depart));
+        for (arrive, depart) in rests.chain(std::iter::once((last, last))) {
+            let mut t = from + WAYPOINT_MS;
+            while t + WAYPOINT_MS / 3 < arrive {
+                if let Some(p) = cursor_at(input, t) {
+                    out.push(Dest {
+                        arrive: t,
+                        depart: t,
+                        rect: [p[0], p[1], p[0], p[1]],
+                        acted: None,
+                    });
+                }
+                t += WAYPOINT_MS;
+            }
+            from = depart;
+        }
+    }
+    for f in input
+        .focuses
+        .iter()
+        .filter(|f| center_in(input.crop, f.rect))
+    {
+        let t1 = f.t1.max(f.t0);
+        out.push(Dest {
+            arrive: f.t0,
+            depart: t1,
+            rect: to_crop(input.crop, f.rect),
+            acted: Some(t1),
+        });
+    }
+    out.sort_by_key(|d| d.arrive);
+    out
+}
+
+/// Minimum-jerk ease: no velocity or acceleration at either end.
+fn ease(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * u * (10.0 - u * (15.0 - 6.0 * u))
+}
+
+/// One change of a camera value, eased over `dur` ms from `start` (0 is a cut). A value is the
+/// sum of its steps, so a move that begins before the last one ends blends into it without a
+/// jolt.
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    start: f64,
+    dur: f64,
+    delta: f64,
+}
+
+fn value(initial: f64, steps: &[Step], t: f64) -> f64 {
+    steps.iter().fold(initial, |v, s| {
+        let u = if s.dur <= 0.0 {
+            if t >= s.start { 1.0 } else { 0.0 }
+        } else {
+            ease((t - s.start) / s.dur)
+        };
+        v + s.delta * u
+    })
+}
+
+/// A long pan pulls back by `depth` (log scale) at its middle and none at its ends, so both
+/// places stay in sight on the way.
+#[derive(Clone, Copy, Debug)]
+struct Dip {
+    start: f64,
+    dur: f64,
+    depth: f64,
+}
+
+fn dip(dips: &[Dip], t: f64) -> f64 {
+    dips.iter()
+        .map(|d| {
+            let u = ((t - d.start) / d.dur).clamp(0.0, 1.0);
+            d.depth * (4.0 * u * (1.0 - u)).powi(3)
+        })
+        .sum()
+}
+
+/// Adds a move of the focus to `to` (crop space) with the view's half size `half`.
+fn push_move(
+    steps: &mut [Vec<Step>; 2],
+    dips: &mut Vec<Dip>,
+    cur: &mut [f32; 2],
+    to: [f32; 2],
+    (start, dur): (f64, f64),
+    half: [f32; 2],
+    scale: f32,
+) {
+    let delta = [to[0] - cur[0], to[1] - cur[1]];
+    if delta.iter().all(|d| d.abs() < 1e-4) {
+        return;
+    }
+    for axis in 0..2 {
+        steps[axis].push(Step {
+            start,
+            dur,
+            delta: f64::from(delta[axis]),
+        });
+    }
+    let views = (delta[0].abs() / (2.0 * half[0])).max(delta[1].abs() / (2.0 * half[1]));
+    if dur > 0.0 && scale > 1.0 && views > 0.9 {
+        dips.push(Dip {
+            start,
+            dur,
+            depth: (0.5 * f64::from(1.0 + views).ln()).min(f64::from(scale).ln()),
+        });
+    }
+    *cur = to;
+}
+
+/// `Follow::Ahead`. The whole recording is known, so the camera is planned from where the
+/// pointer is going: it holds still while each place the pointer rests or acts stays in the
+/// central `COMFORT` of the view, and when one won't, it frames that place (with whatever comes
+/// within `GROUP_MS` that fits) in a move that starts `lead_ms` before the pointer leaves and
+/// lasts about as long as its trip, at least 0.75 and at most 1.75 of `duration_s`.
+fn ahead(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
+    let base = base_view(input);
+    let (bw, bh) = (base[0] as f64, base[1] as f64);
+    let move_ms = params.duration_s.max(0.05) * 1_000.0;
+    let scale_of = |t: u64| {
+        zooms
+            .iter()
+            .rposition(|z| z.start <= t)
+            .filter(|&i| t < zooms[i].end)
+            .map_or(1.0, |i| zooms[i].scale.max(1.0))
+    };
+    // The zoom eases in log space, so zooming in and out read as the same speed.
+    let mut scale_steps = Vec::new();
+    let mut level = 0.0_f64;
+    let mut changes: Vec<u64> = zooms.iter().flat_map(|z| [z.start, z.end]).collect();
+    changes.sort_unstable();
+    changes.dedup();
+    for t in changes {
+        let target = f64::from(scale_of(t)).ln();
+        if (target - level).abs() > 1e-6 {
+            scale_steps.push(Step {
+                start: t as f64,
+                dur: move_ms,
+                delta: target - level,
+            });
+            level = target;
+        }
+    }
+    let half = |t: u64| {
+        let s = scale_of(t);
+        [0.5 * base[0] / s, 0.5 * base[1] / s]
+    };
+    let wide = |h: [f32; 2]| h[0] >= 0.4999 && h[1] >= 0.4999;
+    let frame =
+        |c: [f32; 2], h: [f32; 2]| [c[0].clamp(h[0], 1.0 - h[0]), c[1].clamp(h[1], 1.0 - h[1])];
+    let full_base = base[0] >= 0.999 && base[1] >= 0.999;
+
+    let dests = destinations(input);
+    let first = dests
+        .first()
+        .map(|d| centre(d.rect))
+        .or_else(|| cursor_at(input, 0))
+        .unwrap_or([0.5, 0.5]);
+    let initial = frame(first, half(0));
+    let mut cur = initial;
+    let mut steps: [Vec<Step>; 2] = [Vec::new(), Vec::new()];
+    let mut dips = Vec::new();
+    let mut zone_start = 0_u64;
+    // Destinations framed with an earlier one need no move of their own.
+    let mut framed_to = 0_usize;
+
+    // When to move for the pointer arriving at `arrive` (the `i`th destination or later): a
+    // little before it leaves the last place, never while the user is still acting there, never
+    // before `floor`, and for about as long as its trip.
+    let timing = |i: usize, arrive: u64, floor: u64| {
+        let before = &dests[..i];
+        let left = before
+            .iter()
+            .map(|e| e.depart)
+            .filter(|&t| t <= arrive)
+            .max()
+            .unwrap_or(0);
+        let acted = before
+            .iter()
+            .filter_map(|e| e.acted)
+            .filter(|&t| t <= arrive)
+            .max();
+        let mut start = left.saturating_sub(params.lead_ms).max(floor);
+        if let Some(acted) = acted {
+            start = start.max(acted + AFTER_ACTION_MS);
+        }
+        let start = start.min(arrive) as f64;
+        let dur = (arrive as f64 - start).clamp(0.75 * move_ms, 1.75 * move_ms);
+        (start, dur)
+    };
+    let within = |c: [f32; 2], r: Rect, h: [f32; 2], fraction: f32| {
+        (0..2).all(|a| {
+            (r[a] - c[a]).abs() <= fraction * h[a] && (r[a + 2] - c[a]).abs() <= fraction * h[a]
+        })
+    };
+
+    // Zoom starts come before destinations at the same time.
+    let mut events: Vec<(u64, bool, usize)> = zooms
+        .iter()
+        .enumerate()
+        .map(|(i, z)| (z.start, false, i))
+        .chain(dests.iter().enumerate().map(|(i, d)| (d.arrive, true, i)))
+        .collect();
+    events.sort_by_key(|e| (e.0, e.1));
+    for (t, is_dest, i) in events {
+        let h = half(t);
+        if wide(h) {
+            continue;
+        }
+        if !is_dest {
+            let floor = zone_start;
+            zone_start = t;
+            let z = zooms[i];
+            let c = to_crop(
+                input.crop,
+                [z.center[0], z.center[1], z.center[0], z.center[1]],
+            );
+            let to = frame([c[0], c[1]], h);
+            // From the whole picture, the focus doesn't show: start the zoom on its place.
+            let cut = full_base && value(0.0, &scale_steps, t as f64).exp() < 1.002;
+            // From another zoom, pan as for the pointer getting there.
+            let arrival = dests
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.arrive + GROUP_MS >= t && d.arrive < z.end)
+                .find(|(_, d)| within(to, d.rect, h, COMFORT));
+            let when = match arrival {
+                _ if cut => (t as f64, 0.0),
+                Some((j, d)) => timing(j, d.arrive, floor),
+                None => (t as f64, move_ms),
+            };
+            push_move(&mut steps, &mut dips, &mut cur, to, when, h, scale_of(t));
+            continue;
+        }
+        let d = dests[i];
+        if within(cur, d.rect, h, COMFORT) || (i <= framed_to && within(cur, d.rect, h, GROUP_FIT))
+        {
+            continue;
+        }
+        // A short visit to something already in view isn't worth a move.
+        if within(cur, d.rect, h, VISIBLE) && stay(input, centre(d.rect), d.arrive) < BRIEF_MS {
+            continue;
+        }
+        let mut group = d.rect;
+        framed_to = i;
+        for (j, e) in dests.iter().enumerate().skip(i + 1) {
+            if e.arrive > d.arrive + GROUP_MS || scale_of(e.arrive) != scale_of(d.arrive) {
+                break;
+            }
+            let u = union(group, e.rect);
+            if u[2] - u[0] > 2.0 * GROUP_FIT * h[0] || u[3] - u[1] > 2.0 * GROUP_FIT * h[1] {
+                break;
+            }
+            (group, framed_to) = (u, j);
+        }
+        let when = timing(i, d.arrive, zone_start);
+        push_move(
+            &mut steps,
+            &mut dips,
+            &mut cur,
+            frame(centre(group), h),
+            when,
+            h,
+            scale_of(t),
+        );
+    }
+
+    let frames = (input.duration_ms as f64 / STEP_MS).ceil() as usize + 1;
+    (0..frames)
+        .map(|k| {
+            let t_ms = k as f64 * STEP_MS;
+            let s = (value(0.0, &scale_steps, t_ms) - dip(&dips, t_ms))
+                .exp()
+                .max(1.0);
+            let fx = value(f64::from(initial[0]), &steps[0], t_ms);
+            let fy = value(f64::from(initial[1]), &steps[1], t_ms);
+            let (kx, ky) = (s / bw, s / bh);
+            let ox = (0.5 - kx * fx).clamp(1.0 - kx, 0.0);
+            let oy = (0.5 - ky * fy).clamp(1.0 - ky, 0.0);
+            CameraKey {
+                t_ms,
+                rect: view_rect(input, kx, ky, ox, oy),
+            }
+        })
+        .collect()
 }
 
 /// Drops a key whose rectangle equals both neighbours'.
@@ -797,6 +1203,170 @@ mod tests {
             "{c:?}"
         );
         assert!(scale_at(&keys, 9_500.0) < 1.02);
+    }
+
+    fn ahead() -> Params {
+        Params {
+            follow: Follow::Ahead,
+            ..Params::default()
+        }
+    }
+
+    /// Rests at each point until the next leg's `leave`, then moves straight there in `ms`.
+    fn path(start: [f32; 2], legs: &[(u64, u64, [f32; 2])]) -> Vec<(u64, f32, f32)> {
+        let mut out = vec![(0, start[0], start[1])];
+        let mut at = start;
+        for &(leave, ms, to) in legs {
+            out.push((leave, at[0], at[1]));
+            let n = (ms / 16).max(1);
+            for i in 1..=n {
+                let f = i as f32 / n as f32;
+                out.push((
+                    leave + ms * i / n,
+                    at[0] + (to[0] - at[0]) * f,
+                    at[1] + (to[1] - at[1]) * f,
+                ));
+            }
+            at = to;
+        }
+        out
+    }
+
+    fn held(scale: f32, center: [f32; 2]) -> [Zoom; 1] {
+        [Zoom {
+            start: 0,
+            end: 60_000,
+            scale,
+            center,
+            anchor: None,
+        }]
+    }
+
+    #[test]
+    fn ahead_moves_to_where_the_pointer_goes_before_it_gets_there() {
+        let cursor = path([0.25, 0.5], &[(3_000, 300, [0.75, 0.5])]);
+        let i = input(8_000, FULL, &[], &cursor);
+        let zooms = held(2.0, [0.25, 0.5]);
+        let keys = plan_with(&i, &ahead(), &zooms);
+        assert!((centre_at(&keys, 2_500.0)[0] - 0.25).abs() < 1e-3, "still");
+        let leaving = centre_at(&keys, 2_980.0)[0];
+        assert!(
+            leaving > 0.27,
+            "moving before the pointer leaves: {leaving}"
+        );
+        let arrived = centre_at(&keys, 3_330.0)[0];
+        assert!((arrived - 0.75).abs() < 0.01, "there with it: {arrived}");
+        assert!(scale_at(&keys, 2_990.0) < 1.7, "a long pan pulls back");
+        assert!((scale_at(&keys, 3_500.0) - 2.0).abs() < 1e-3);
+        // Following loosely, the camera is still on its way.
+        let loose = plan_with(&i, &Params::default(), &zooms);
+        assert!(centre_at(&loose, 3_330.0)[0] < arrived - 0.1);
+    }
+
+    #[test]
+    fn ahead_holds_still_while_the_pointer_stays_in_view() {
+        let cursor = path(
+            [0.5, 0.5],
+            &[
+                (1_000, 200, [0.6, 0.55]),
+                (2_500, 300, [0.42, 0.45]),
+                (4_000, 150, [0.55, 0.6]),
+                (6_000, 400, [0.45, 0.42]),
+            ],
+        );
+        let i = input(9_000, FULL, &[], &cursor);
+        let keys = plan_with(&i, &ahead(), &held(2.0, [0.5, 0.5]));
+        let at = rect_at(&keys, 1_000.0);
+        for t in (1_000..9_000).step_by(50) {
+            assert_eq!(rect_at(&keys, t as f64), at, "moved at {t}");
+        }
+    }
+
+    #[test]
+    fn ahead_lets_a_short_visit_in_sight_go() {
+        // A moment near the top of the view, then on to the left: one move, not two.
+        let cursor = path(
+            [0.5, 0.5],
+            &[(2_000, 200, [0.55, 0.30]), (2_700, 300, [0.15, 0.5])],
+        );
+        let i = input(7_000, FULL, &[], &cursor);
+        let keys = plan_with(&i, &ahead(), &held(2.0, [0.5, 0.5]));
+        let still = rect_at(&keys, 1_500.0);
+        for t in (1_500..2_350).step_by(50) {
+            assert_eq!(
+                rect_at(&keys, t as f64),
+                still,
+                "moved for the visit at {t}"
+            );
+        }
+        assert!(centre_at(&keys, 4_500.0)[0] < 0.3, "went on to the left");
+    }
+
+    #[test]
+    fn ahead_frames_a_back_and_forth_in_one_move() {
+        let (a, b) = ([0.3, 0.5], [0.62, 0.5]);
+        let cursor = path(a, &[(2_000, 300, b), (3_000, 300, a)]);
+        let i = input(8_000, FULL, &[], &cursor);
+        let keys = plan_with(&i, &ahead(), &held(2.0, a));
+        // Once the opening zoom has landed on `a`.
+        let mut last = 0.0_f32;
+        for t in (1_000..8_000).step_by(20) {
+            let x = centre_at(&keys, t as f64)[0];
+            assert!(x >= last - 1e-5, "turned back at {t}: {x} < {last}");
+            last = x;
+        }
+        assert!((last - 0.46).abs() < 0.01, "both in view: {last}");
+    }
+
+    #[test]
+    fn ahead_zooms_in_before_a_click_it_travels_to() {
+        let cursor: Vec<(u64, f32, f32)> = (0..=12)
+            .map(|i| (2_300 + i * 67, 0.1 + 0.8 * i as f32 / 12.0, 0.5))
+            .collect();
+        let focuses = [click(3_100, 0.9, 0.5)];
+        let i = input(9_000, FULL, &focuses, &cursor);
+        let params = ahead();
+        let keys = plan_with(&i, &params, &auto_zooms(&i, &params));
+        assert!(
+            scale_at(&keys, 3_100.0) > 1.6,
+            "{}",
+            scale_at(&keys, 3_100.0)
+        );
+        assert!(centre_at(&keys, 3_100.0)[0] > 0.7);
+    }
+
+    #[test]
+    fn ahead_moves_smoothly() {
+        let focuses = [
+            click(3_000, 0.3, 0.3),
+            click(4_000, 0.7, 0.6),
+            click(12_000, 0.5, 0.5),
+        ];
+        let cursor = path(
+            [0.3, 0.3],
+            &[(3_200, 400, [0.7, 0.6]), (11_000, 500, [0.5, 0.5])],
+        );
+        let i = input(20_000, FULL, &focuses, &cursor);
+        let params = ahead();
+        let keys = plan_with(&i, &params, &auto_zooms(&i, &params));
+        let (mut previous, mut last_step) = (rect_at(&keys, 0.0), [0.0_f32; 4]);
+        let (mut biggest, mut jerk) = (0.0_f32, 0.0_f32);
+        let mut t = 0.0;
+        while t < 20_000.0 {
+            let r = rect_at(&keys, t);
+            let delta: [f32; 4] = std::array::from_fn(|i| r[i] - previous[i]);
+            biggest = biggest.max(delta.iter().fold(0.0, |m, d| m.max(d.abs())));
+            jerk = jerk.max(
+                (0..4)
+                    .map(|i| (delta[i] - last_step[i]).abs())
+                    .fold(0.0, f32::max),
+            );
+            assert!(r[0] >= -1e-5 && r[2] <= 1.0 + 1e-5, "{r:?}");
+            (previous, last_step) = (r, delta);
+            t += STEP_MS;
+        }
+        assert!(biggest < 0.03, "no frame jumps: {biggest}");
+        assert!(jerk < 0.006, "velocity never snaps: {jerk}");
     }
 
     #[test]

@@ -806,8 +806,12 @@ scrawl studio latest                       # the editor (also the menu's Open La
 scrawl export latest --studio --out demo.mp4
 ```
 
+The camera is planned ahead: it holds still while what the pointer goes to stays in view, and when
+it won't, it moves to frame the next place the pointer rests or clicks, starting a little before the
+pointer leaves, so the view settles where the pointer arrives instead of trailing after it.
+
 The editor previews the finished video and lets you change it afterwards, a little or a lot: zoom,
-smoothness and follow (dead zone, always centered, or still), each zoom on the timeline (drag to move,
+movement, anticipation and follow (ahead, loose, centered, or still), each zoom on the timeline (drag to move,
 drag an edge to resize, double-click to add, ⌫ to remove), the pointer's size, smoothing and click
 effect, the wallpaper, padding, corners and shadow, the trim, and the output (source shape, 16:9, 9:16
 or square, 1080p to 4K, 60 or 30 fps). ⌘Z undoes. Edits are saved in the bundle's `studio.json`;

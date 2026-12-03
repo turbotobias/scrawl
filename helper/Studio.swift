@@ -40,8 +40,9 @@ struct StudioOutput: Codable, Equatable {
 struct StudioSettings: Codable, Equatable {
   var zoom = 1.8
   var smoothness = 0.9
-  var follow = "deadZone"
+  var follow = "ahead"
   var deadZone = 0.22
+  var anticipation = 0.3
   var hold = 2.5
   var autoZoom = true
   var zoomOutOnScroll = true
@@ -832,9 +833,10 @@ struct StudioInspector: View {
       VStack(alignment: .leading, spacing: 4) {
         Text("Follow the pointer").font(.callout)
         Picker("", selection: $model.settings.follow) {
-          Text("Loosely").tag("deadZone")
-          Text("Centered").tag("center")
-          Text("Hold still").tag("still")
+          Text("Ahead").tag("ahead")
+          Text("Loose").tag("deadZone")
+          Text("Center").tag("center")
+          Text("Still").tag("still")
         }
         .pickerStyle(.segmented)
         .labelsHidden()
@@ -842,6 +844,7 @@ struct StudioInspector: View {
       if model.settings.follow == "deadZone" {
         slider("Free area", value: $model.settings.deadZone, in: 0.05...0.4, shown: "\(Int(model.settings.deadZone * 100))%")
       }
+      slider("Anticipation", value: $model.settings.anticipation, in: 0...1, shown: String(format: "%.2f s", model.settings.anticipation))
       slider("Hold after activity", value: $model.settings.hold, in: 0.5...6, shown: String(format: "%.1f s", model.settings.hold))
       Toggle("Zoom out to scroll", isOn: $model.settings.zoomOutOnScroll)
       Text("Double-click the zoom lane to add a zoom; drag one to move it, its edges to resize.")
