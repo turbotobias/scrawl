@@ -808,7 +808,10 @@ scrawl export latest --studio --out demo.mp4
 
 The camera is planned ahead: it holds still while what the pointer goes to stays in view, and when
 it won't, it moves to frame the next place the pointer rests or clicks, starting a little before the
-pointer leaves, so the view settles where the pointer arrives instead of trailing after it.
+pointer leaves, so the view settles where the pointer arrives instead of trailing after it. It frames
+what's on screen, not just the pointer: it reads the recording's layout (panels, cards, gutters,
+borders) and fits the panel or card the pointer goes to with room around it, puts the view's edges in
+gutters rather than through text, and takes in a toolbar or tab bar left near the recording's edge.
 
 The editor previews the finished video and lets you change it afterwards, a little or a lot: zoom,
 movement, anticipation and follow (ahead, loose, centered, or still), each zoom on the timeline (drag to move,

@@ -71,6 +71,7 @@ struct StudioState: Decodable {
   var timeline: [StudioZoom]
   var canUndo: Bool
   var canRedo: Bool
+  var readingLayout: Bool?
 }
 
 struct StudioEvent: Hashable {
@@ -138,6 +139,8 @@ final class StudioModel: ObservableObject {
   @Published var trimEnd: Double = 1
   @Published var canUndo = false
   @Published var canRedo = false
+  /// The camera is planned without the screen's layout until it's read.
+  @Published var readingLayout = false
   @Published var selected: Int?
   @Published var playhead: Double = 0
   @Published var playing = false
@@ -196,6 +199,11 @@ final class StudioModel: ObservableObject {
           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { return }
     if let state = object["state"] { receive(state: state) }
+    if let state = object["layoutState"] {
+      // Sent unasked, so it answers no change in flight.
+      inFlight += 1
+      receive(state: state)
+    }
     if let export = object["export"] as? [String: Any] {
       if let progress = export["progress"] as? Double {
         exportState = .running(progress)
@@ -221,6 +229,7 @@ final class StudioModel: ObservableObject {
     timeline = state.timeline
     canUndo = state.canUndo
     canRedo = state.canRedo
+    readingLayout = state.readingLayout ?? false
     if inFlight == 0 {
       // A slider still moving would jump back to an older value; only settle when caught up.
       quiet = true
@@ -843,6 +852,12 @@ struct StudioInspector: View {
       }
       if model.settings.follow == "deadZone" {
         slider("Free area", value: $model.settings.deadZone, in: 0.05...0.4, shown: "\(Int(model.settings.deadZone * 100))%")
+      }
+      if model.readingLayout && model.settings.follow == "ahead" {
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.small)
+          Text("Reading the screen's layout…").font(.caption).foregroundStyle(.secondary)
+        }
       }
       slider("Anticipation", value: $model.settings.anticipation, in: 0...1, shown: String(format: "%.2f s", model.settings.anticipation))
       slider("Hold after activity", value: $model.settings.hold, in: 0.5...6, shown: String(format: "%.1f s", model.settings.hold))

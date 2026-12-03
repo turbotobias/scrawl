@@ -81,6 +81,8 @@ pub struct Input<'a> {
     pub cursor: &'a [(u64, f32, f32)],
     /// When the user scrolled, for `Params::zoom_out_on_scroll`.
     pub scrolls: &'a [u64],
+    /// What's on screen (`layout`), for `Follow::Ahead` to frame whole things.
+    pub layout: Option<&'a super::layout::Layout>,
 }
 
 /// How the camera keeps the cursor in view while zoomed.
@@ -636,43 +638,216 @@ fn dip(dips: &[Dip], t: f64) -> f64 {
         .sum()
 }
 
-/// Adds a move of the focus to `to` (crop space) with the view's half size `half`.
-fn push_move(
-    steps: &mut [Vec<Step>; 2],
-    dips: &mut Vec<Dip>,
-    cur: &mut [f32; 2],
-    to: [f32; 2],
-    (start, dur): (f64, f64),
-    half: [f32; 2],
-    scale: f32,
-) {
-    let delta = [to[0] - cur[0], to[1] - cur[1]];
-    if delta.iter().all(|d| d.abs() < 1e-4) {
-        return;
+/// Room kept around a framed block, as a fraction of the view.
+const ROOM: f32 = 0.06;
+/// The view may widen to this much of the zoom (scale × 0.85) to take in one more layer around
+/// what it frames.
+const WIDEN: f32 = 0.85;
+/// How far the view may be nudged so its edges fall in gutters, as a fraction of the view.
+const NUDGE: f32 = 0.12;
+/// How far it may move to take in what's left between it and the recording's edge (a toolbar,
+/// a tab bar, the menu bar), as a fraction of the view.
+const EDGE_REACH: f32 = 0.3;
+
+fn within(c: [f32; 2], r: Rect, h: [f32; 2], fraction: f32) -> bool {
+    (0..2).all(|a| {
+        (r[a] - c[a]).abs() <= fraction * h[a] && (r[a + 2] - c[a]).abs() <= fraction * h[a]
+    })
+}
+
+fn contains(outer: Rect, inner: Rect) -> bool {
+    outer[0] <= inner[0] && outer[1] <= inner[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
+}
+
+fn area(r: &Rect) -> f32 {
+    (r[2] - r[0]) * (r[3] - r[1])
+}
+
+/// How a view frames something: where it's centred (crop space), what part of the zoom's scale
+/// it uses (1, or down to `WIDEN` to take in more), and what it frames.
+#[derive(Clone, Copy, Debug)]
+struct Shot {
+    focus: [f32; 2],
+    factor: f32,
+    framed: Rect,
+}
+
+/// How to frame `target` (crop space) at `t` with a view of half size `h`. With the recording's
+/// layout: on the largest block around it that fits with `ROOM` to spare, or the next one out if
+/// widening to `WIDEN` takes it in; then each axis nudged (up to `NUDGE`) so the view's edges fall
+/// in gutters rather than through blocks, with room between them and what's kept, and onto the
+/// recording's own edge when that's close.
+fn compose(input: &Input, t: u64, target: Rect, h: [f32; 2]) -> Shot {
+    let clamp =
+        |c: [f32; 2], h: [f32; 2]| [c[0].clamp(h[0], 1.0 - h[0]), c[1].clamp(h[1], 1.0 - h[1])];
+    let plain = Shot {
+        focus: clamp(centre(target), h),
+        factor: 1.0,
+        framed: target,
+    };
+    // Without the recording's layout, only where the pointer goes.
+    let Some(layout) = input.layout else {
+        return plain;
+    };
+    let blocks: Vec<Rect> = layout
+        .page(t)
+        .map(|page| page.blocks.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|b| to_crop(input.crop, b.rect))
+        .filter(|r| r[2] - r[0] > 1e-4 && r[3] - r[1] > 1e-4)
+        .collect();
+    let view = [2.0 * h[0], 2.0 * h[1]];
+    // The part of the zoom a block needs to fit with room around it.
+    let needs = |b: &Rect| {
+        (0..2)
+            .map(|a| (view[a] * (1.0 - 2.0 * ROOM) / (b[a + 2] - b[a]).max(1e-6)).min(1.0))
+            .fold(1.0_f32, f32::min)
+    };
+    let c = centre(target);
+    let mut around: Vec<&Rect> = blocks
+        .iter()
+        .filter(|b| b[0] <= c[0] && c[0] <= b[2] && b[1] <= c[1] && c[1] <= b[3])
+        .collect();
+    around.sort_by(|a, b| area(a).total_cmp(&area(b)));
+    let pick = match around.iter().rposition(|b| needs(b) >= 1.0) {
+        Some(i) => around
+            .get(i + 1)
+            .filter(|b| needs(b) >= WIDEN)
+            .or(around.get(i)),
+        None => around.first().filter(|b| needs(b) >= WIDEN),
+    };
+    let mut shot = plain;
+    if let Some(&&b) = pick {
+        let factor = needs(&b);
+        let wider = [h[0] / factor, h[1] / factor];
+        let focus = clamp(centre(b), wider);
+        if within(focus, target, wider, VISIBLE) {
+            shot = Shot {
+                focus,
+                factor,
+                framed: union(b, target),
+            };
+        }
     }
+
+    let hv = [h[0] / shot.factor, h[1] / shot.factor];
+    let view = [2.0 * hv[0], 2.0 * hv[1]];
     for axis in 0..2 {
-        steps[axis].push(Step {
-            start,
-            dur,
-            delta: f64::from(delta[axis]),
-        });
+        let other = 1 - axis;
+        let aim = shot.focus;
+        let (olo, ohi) = (aim[other] - hv[other], aim[other] + hv[other]);
+        let (near_lo, near_hi) = (
+            aim[axis] - hv[axis] - NUDGE * view[axis],
+            aim[axis] + hv[axis] + NUDGE * view[axis],
+        );
+        // Blocks along this axis's edges that could be kept whole or left out.
+        let edges: Vec<(f32, f32, f32)> = blocks
+            .iter()
+            .filter(|b| b[axis + 2] - b[axis] < 0.9 * view[axis])
+            .filter(|b| b[axis + 2] > near_lo && b[axis] < near_hi)
+            .filter_map(|b| {
+                let overlap = b[other + 2].min(ohi) - b[other].max(olo);
+                (overlap > 0.0).then_some((b[axis], b[axis + 2], overlap / view[other]))
+            })
+            .collect();
+        let pad = 0.015 * view[axis];
+        let cost = |at: f32| {
+            let (lo, hi) = (at - hv[axis], at + hv[axis]);
+            let mut cost = 0.25 * (at - aim[axis]).abs() / view[axis];
+            for &(a, z, weight) in &edges {
+                let (a, z) = (a - pad, z + pad);
+                for edge in [lo, hi] {
+                    if a < edge && edge < z {
+                        cost += weight * ((edge - a).min(z - edge) / view[axis] + 0.02);
+                    }
+                }
+            }
+            // What's left out between the view and the recording's edge, when that's near
+            // where it's aimed.
+            let near = [aim[axis] - hv[axis], 1.0 - aim[axis] - hv[axis]]
+                .map(|sliver| sliver < EDGE_REACH * view[axis]);
+            for (sliver, near) in [lo, 1.0 - hi].into_iter().zip(near) {
+                if near && sliver > 1e-4 {
+                    cost += sliver / view[axis] + 0.02;
+                }
+            }
+            cost
+        };
+        const STEPS: i32 = 24;
+        let best = (-STEPS..=STEPS)
+            .map(|k| {
+                (aim[axis] + NUDGE * view[axis] * k as f32 / STEPS as f32)
+                    .clamp(hv[axis], 1.0 - hv[axis])
+            })
+            .chain([hv[axis], 1.0 - hv[axis]])
+            .filter(|&at| (at - aim[axis]).abs() <= EDGE_REACH * view[axis] + 1e-6)
+            .filter(|&at| {
+                let mut v = aim;
+                v[axis] = at;
+                within(v, target, hv, VISIBLE)
+            })
+            .min_by(|a, b| cost(*a).total_cmp(&cost(*b)));
+        if let Some(at) = best {
+            shot.focus[axis] = at;
+        }
     }
-    let views = (delta[0].abs() / (2.0 * half[0])).max(delta[1].abs() / (2.0 * half[1]));
-    if dur > 0.0 && scale > 1.0 && views > 0.9 {
-        dips.push(Dip {
-            start,
-            dur,
-            depth: (0.5 * f64::from(1.0 + views).ln()).min(f64::from(scale).ln()),
-        });
+    shot
+}
+
+/// The moves planned so far, as eased steps.
+struct Moves {
+    focus: [Vec<Step>; 2],
+    /// The view's share of the zoom, in log scale (0, or negative to widen).
+    widen: Vec<Step>,
+    dips: Vec<Dip>,
+    cur: [f32; 2],
+    factor: f32,
+    framed: Rect,
+}
+
+impl Moves {
+    /// Moves to `shot` over `(start, dur)`; `half` is the zoom's view and `scale` its scale.
+    fn to(&mut self, shot: Shot, (start, dur): (f64, f64), half: [f32; 2], scale: f32) {
+        self.framed = shot.framed;
+        let change = f64::from(shot.factor).ln() - f64::from(self.factor).ln();
+        if change.abs() > 1e-3 {
+            self.widen.push(Step {
+                start,
+                dur,
+                delta: change,
+            });
+            self.factor = shot.factor;
+        }
+        let delta = [shot.focus[0] - self.cur[0], shot.focus[1] - self.cur[1]];
+        if delta.iter().all(|d| d.abs() < 1e-4) {
+            return;
+        }
+        for axis in 0..2 {
+            self.focus[axis].push(Step {
+                start,
+                dur,
+                delta: f64::from(delta[axis]),
+            });
+        }
+        let views = (delta[0].abs() / (2.0 * half[0])).max(delta[1].abs() / (2.0 * half[1]));
+        if dur > 0.0 && scale > 1.0 && views > 0.9 {
+            self.dips.push(Dip {
+                start,
+                dur,
+                depth: (0.5 * f64::from(1.0 + views).ln()).min(f64::from(scale).ln()),
+            });
+        }
+        self.cur = shot.focus;
     }
-    *cur = to;
 }
 
 /// `Follow::Ahead`. The whole recording is known, so the camera is planned from where the
 /// pointer is going: it holds still while each place the pointer rests or acts stays in the
-/// central `COMFORT` of the view, and when one won't, it frames that place (with whatever comes
-/// within `GROUP_MS` that fits) in a move that starts `lead_ms` before the pointer leaves and
-/// lasts about as long as its trip, at least 0.75 and at most 1.75 of `duration_s`.
+/// central `COMFORT` of the view (or inside what the view framed), and when one won't, it frames
+/// that place (with whatever comes within `GROUP_MS` that fits, and the design around it:
+/// `compose`) in a move that starts `lead_ms` before the pointer leaves and lasts about as long
+/// as its trip, at least 0.75 and at most 1.75 of `duration_s`.
 fn ahead(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
     let base = base_view(input);
     let (bw, bh) = (base[0] as f64, base[1] as f64);
@@ -717,9 +892,14 @@ fn ahead(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
         .or_else(|| cursor_at(input, 0))
         .unwrap_or([0.5, 0.5]);
     let initial = frame(first, half(0));
-    let mut cur = initial;
-    let mut steps: [Vec<Step>; 2] = [Vec::new(), Vec::new()];
-    let mut dips = Vec::new();
+    let mut moves = Moves {
+        focus: [Vec::new(), Vec::new()],
+        widen: Vec::new(),
+        dips: Vec::new(),
+        cur: initial,
+        factor: 1.0,
+        framed: [initial[0], initial[1], initial[0], initial[1]],
+    };
     let mut zone_start = 0_u64;
     // Destinations framed with an earlier one need no move of their own.
     let mut framed_to = 0_usize;
@@ -748,11 +928,6 @@ fn ahead(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
         let dur = (arrive as f64 - start).clamp(0.75 * move_ms, 1.75 * move_ms);
         (start, dur)
     };
-    let within = |c: [f32; 2], r: Rect, h: [f32; 2], fraction: f32| {
-        (0..2).all(|a| {
-            (r[a] - c[a]).abs() <= fraction * h[a] && (r[a + 2] - c[a]).abs() <= fraction * h[a]
-        })
-    };
 
     // Zoom starts come before destinations at the same time.
     let mut events: Vec<(u64, bool, usize)> = zooms
@@ -775,10 +950,11 @@ fn ahead(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
                 input.crop,
                 [z.center[0], z.center[1], z.center[0], z.center[1]],
             );
-            let to = frame([c[0], c[1]], h);
+            let point = [c[0], c[1], c[0], c[1]];
             // From the whole picture, the focus doesn't show: start the zoom on its place.
             let cut = full_base && value(0.0, &scale_steps, t as f64).exp() < 1.002;
             // From another zoom, pan as for the pointer getting there.
+            let to = frame([c[0], c[1]], h);
             let arrival = dests
                 .iter()
                 .enumerate()
@@ -789,16 +965,20 @@ fn ahead(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
                 Some((j, d)) => timing(j, d.arrive, floor),
                 None => (t as f64, move_ms),
             };
-            push_move(&mut steps, &mut dips, &mut cur, to, when, h, scale_of(t));
+            let seen = arrival.map_or(t, |(_, d)| d.arrive.max(t));
+            moves.to(compose(input, seen, point, h), when, h, scale_of(t));
             continue;
         }
         let d = dests[i];
-        if within(cur, d.rect, h, COMFORT) || (i <= framed_to && within(cur, d.rect, h, GROUP_FIT))
+        let hv = [h[0] / moves.factor, h[1] / moves.factor];
+        let settled = within(moves.cur, d.rect, hv, COMFORT)
+            || (i <= framed_to && within(moves.cur, d.rect, hv, GROUP_FIT))
+            || (contains(moves.framed, d.rect) && within(moves.cur, d.rect, hv, VISIBLE));
+        // A short visit to something already in view isn't worth a move either.
+        if settled
+            || (within(moves.cur, d.rect, hv, VISIBLE)
+                && stay(input, centre(d.rect), d.arrive) < BRIEF_MS)
         {
-            continue;
-        }
-        // A short visit to something already in view isn't worth a move.
-        if within(cur, d.rect, h, VISIBLE) && stay(input, centre(d.rect), d.arrive) < BRIEF_MS {
             continue;
         }
         let mut group = d.rect;
@@ -814,26 +994,19 @@ fn ahead(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
             (group, framed_to) = (u, j);
         }
         let when = timing(i, d.arrive, zone_start);
-        push_move(
-            &mut steps,
-            &mut dips,
-            &mut cur,
-            frame(centre(group), h),
-            when,
-            h,
-            scale_of(t),
-        );
+        moves.to(compose(input, d.arrive, group, h), when, h, scale_of(t));
     }
 
     let frames = (input.duration_ms as f64 / STEP_MS).ceil() as usize + 1;
     (0..frames)
         .map(|k| {
             let t_ms = k as f64 * STEP_MS;
-            let s = (value(0.0, &scale_steps, t_ms) - dip(&dips, t_ms))
-                .exp()
-                .max(1.0);
-            let fx = value(f64::from(initial[0]), &steps[0], t_ms);
-            let fy = value(f64::from(initial[1]), &steps[1], t_ms);
+            let s = (value(0.0, &scale_steps, t_ms) + value(0.0, &moves.widen, t_ms)
+                - dip(&moves.dips, t_ms))
+            .exp()
+            .max(1.0);
+            let fx = value(f64::from(initial[0]), &moves.focus[0], t_ms);
+            let fy = value(f64::from(initial[1]), &moves.focus[1], t_ms);
             let (kx, ky) = (s / bw, s / bh);
             let ox = (0.5 - kx * fx).clamp(1.0 - kx, 0.0);
             let oy = (0.5 - ky * fy).clamp(1.0 - ky, 0.0);
@@ -904,6 +1077,7 @@ mod tests {
             focuses,
             cursor,
             scrolls: &[],
+            layout: None,
         }
     }
 
@@ -1367,6 +1541,73 @@ mod tests {
         }
         assert!(biggest < 0.03, "no frame jumps: {biggest}");
         assert!(jerk < 0.006, "velocity never snaps: {jerk}");
+    }
+
+    fn page(blocks: &[Rect]) -> super::super::layout::Layout {
+        use super::super::layout::{Block, Layout, Page};
+        Layout {
+            pages: vec![Page {
+                t: 0,
+                blocks: blocks
+                    .iter()
+                    .map(|&rect| Block { rect, depth: 1 })
+                    .collect(),
+            }],
+            ..Layout::default()
+        }
+    }
+
+    /// The camera at 1.5 s, held at 2× on `at` with the pointer resting there.
+    fn framed(at: [f32; 2], blocks: &[Rect]) -> (Rect, Rect) {
+        let cursor = [(0, at[0], at[1])];
+        let layout = page(blocks);
+        let mut i = input(3_000, FULL, &[], &cursor);
+        let plain = rect_at(&plan_with(&i, &ahead(), &held(2.0, at)), 1_500.0);
+        i.layout = Some(&layout);
+        (
+            rect_at(&plan_with(&i, &ahead(), &held(2.0, at)), 1_500.0),
+            plain,
+        )
+    }
+
+    #[test]
+    fn ahead_frames_the_card_around_where_the_pointer_goes() {
+        let card = [0.35, 0.3, 0.65, 0.6];
+        let (r, plain) = framed([0.4, 0.45], &[card]);
+        assert!((centre(plain)[0] - 0.4).abs() < 1e-3, "{plain:?}");
+        assert!(contains(r, card), "the whole card: {r:?}");
+        assert!((centre(r)[0] - 0.5).abs() < 0.03, "centred on it: {r:?}");
+    }
+
+    #[test]
+    fn ahead_widens_a_little_for_one_more_layer() {
+        let button = [0.45, 0.45, 0.55, 0.55];
+        let panel = [0.3, 0.3, 0.78, 0.7];
+        let (r, _) = framed([0.5, 0.5], &[button, panel]);
+        let scale = 1.0 / (r[2] - r[0]);
+        assert!(scale < 1.95 && scale > 2.0 * WIDEN - 0.01, "{scale}");
+        assert!(contains(r, panel), "the panel around the button: {r:?}");
+    }
+
+    #[test]
+    fn ahead_keeps_its_edges_out_of_things() {
+        // At 2× on the middle the right edge (0.75) would cut this block in half.
+        let block = [0.70, 0.4, 0.80, 0.6];
+        let (r, plain) = framed([0.5, 0.5], &[block]);
+        assert!((plain[2] - 0.75).abs() < 1e-3);
+        assert!(r[2] >= 0.80 || r[2] <= 0.70, "cut through it: {r:?}");
+    }
+
+    #[test]
+    fn ahead_takes_in_the_edge_of_the_recording_when_close() {
+        let (r, plain) = framed([0.28, 0.5], &[]);
+        assert!((plain[0] - 0.03).abs() < 1e-3, "{plain:?}");
+        assert!(r[0] < 1e-3, "out to the edge: {r:?}");
+        // A fifth of a view from it still goes out to it; half a view doesn't.
+        let (r, plain) = framed([0.36, 0.5], &[]);
+        assert!(plain[0] > 0.1 && r[0] < 1e-3, "{plain:?} → {r:?}");
+        let (r, plain) = framed([0.5, 0.5], &[]);
+        assert!((r[0] - plain[0]).abs() < 1e-3, "{plain:?} → {r:?}");
     }
 
     #[test]

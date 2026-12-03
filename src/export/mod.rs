@@ -16,6 +16,7 @@
 pub mod camera;
 pub mod crop;
 pub mod ink;
+pub mod layout;
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -285,6 +286,7 @@ pub fn camera_rows(
         focuses: &focuses,
         cursor: &cursor,
         scrolls: &[],
+        layout: None,
     })
 }
 
@@ -297,9 +299,43 @@ pub struct Source {
     /// The audio file, where in it the video starts, and how much of it lines up.
     audio: Option<(PathBuf, u64, u64)>,
     pub track: Option<crate::studio::cursor::Track>,
+    /// What's on screen, read on first use (`layout.json`).
+    layout: std::sync::OnceLock<Option<layout::Layout>>,
+    /// The layout is being read elsewhere (`settle_layout`): plans go without it until then.
+    pub defer_layout: bool,
 }
 
 impl Source {
+    /// The recording's layout: saved in the bundle, or read from the video now and saved.
+    pub fn layout(&self) -> Option<&layout::Layout> {
+        if self.defer_layout {
+            return self.layout.get().and_then(Option::as_ref);
+        }
+        self.layout
+            .get_or_init(|| {
+                layout::Layout::load(&self.dir).or_else(|| {
+                    layout::Layout::read(&self.dir, &self.video, self.probe.duration_ms)
+                        .map_err(|error| {
+                            crate::capture::scrawl_log(format!(
+                                "Studio layout: could not read the video: {error:#}"
+                            ));
+                        })
+                        .ok()
+                })
+            })
+            .as_ref()
+    }
+
+    /// The layout read elsewhere, for a source that deferred it.
+    pub fn settle_layout(&self, layout: Option<layout::Layout>) {
+        let _ = self.layout.set(layout);
+    }
+
+    /// Whether plans are still going without a layout that's being read.
+    pub fn reading_layout(&self) -> bool {
+        self.defer_layout && self.layout.get().is_none()
+    }
+
     pub fn open(dir: &Path, bundle: &ScrawlBundle) -> Result<Self> {
         let video = match &bundle.video {
             Some(name) => dir.join(name),
@@ -341,6 +377,8 @@ impl Source {
             probe,
             audio,
             track: crate::studio::cursor::Track::load(dir),
+            layout: std::sync::OnceLock::new(),
+            defer_layout: false,
         })
     }
 }
@@ -436,6 +474,9 @@ pub fn build(
         focuses: &focuses,
         cursor: &cursor,
         scrolls: &scrolls,
+        layout: studio
+            .filter(|doc| doc.settings.follow == camera::Follow::Ahead)
+            .and_then(|_| source.layout()),
     };
     let (keys, zooms) = match studio {
         Some(doc) => {

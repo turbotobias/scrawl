@@ -59,6 +59,7 @@ impl Session {
             "timeline": self.timeline,
             "canUndo": !self.undo.is_empty(),
             "canRedo": !self.redo.is_empty(),
+            "readingLayout": self.source.reading_layout(),
         }))
     }
 }
@@ -230,7 +231,13 @@ fn export_in_background(
 /// draws the window to a PNG instead (at a video time) and returns.
 pub fn open(bundle: &Path, render: Option<(PathBuf, Option<u64>)>) -> Result<()> {
     let (dir, bundle) = crate::handoff::load_bundle(bundle)?;
-    let source = export::Source::open(&dir, &bundle)?;
+    let mut source = export::Source::open(&dir, &bundle)?;
+    // Reading the layout from the video takes a while on a long recording: the window opens
+    // without it and takes it when it's read (a picture of the window waits for it).
+    source.defer_layout = render.is_none() && export::layout::Layout::load(&dir).is_none();
+    let read_layout = source
+        .defer_layout
+        .then(|| (dir.clone(), source.video.clone(), source.probe.duration_ms));
     let title = bundle
         .target
         .app
@@ -282,6 +289,28 @@ pub fn open(bundle: &Path, render: Option<(PathBuf, Option<u64>)>) -> Result<()>
         }),
     );
 
+    let session = Arc::new(Mutex::new(session));
+    if let Some((dir, video, duration_ms)) = read_layout {
+        let (session, pipe) = (session.clone(), pipe.clone());
+        std::thread::spawn(move || {
+            let layout = export::layout::Layout::read(&dir, &video, duration_ms)
+                .map_err(|error| {
+                    crate::capture::scrawl_log(format!(
+                        "Studio layout: could not read the video: {error:#}"
+                    ));
+                })
+                .ok();
+            let Ok(mut session) = session.lock() else {
+                return;
+            };
+            session.source.settle_layout(layout);
+            match session.state() {
+                Ok(state) => send(&pipe, &json!({ "layoutState": state })),
+                Err(error) => crate::capture::scrawl_log(format!("Studio: {error:#}")),
+            }
+        });
+    }
+
     let exporting = Arc::new(AtomicBool::new(false));
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
@@ -291,6 +320,9 @@ pub fn open(bundle: &Path, render: Option<(PathBuf, Option<u64>)>) -> Result<()>
                 crate::capture::scrawl_log(format!("Studio: unreadable request {line:?}: {error}"));
                 continue;
             }
+        };
+        let Ok(mut session) = session.lock() else {
+            break;
         };
         if op == Op::Export {
             export_in_background(
