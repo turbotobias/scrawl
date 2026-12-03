@@ -448,7 +448,7 @@ pub struct Config {
     /// Feature flag: shows **Export Last Capture as Video…** in the menu (default off).
     #[serde(default)]
     pub video_export: Option<bool>,
-    /// `"apple"` (default), `"hex"` or `"command"`: which engine transcribes recordings
+    /// `"apple"` (default), `"parakeet"`, `"hex"` or `"command"`: which engine transcribes recordings
     /// (`transcribe`). The command's own keys are read by `transcribe_command`, not here, so a
     /// malformed one can't reset this struct.
     #[serde(default)]
@@ -466,6 +466,10 @@ pub struct Config {
     /// `hex::PREFERRED_MODELS`).
     #[serde(default)]
     pub hex_model: Option<String>,
+    /// The Parakeet model to use when `transcriber` is `"parakeet"`, by its folder name in
+    /// FluidAudio's models (default: the strongest installed, `parakeet::STRENGTH`).
+    #[serde(default)]
+    pub parakeet_model: Option<String>,
     /// Hex language code (`"en"` by default, `"auto"` for model language detection).
     #[serde(default)]
     pub hex_language: Option<String>,
@@ -578,6 +582,9 @@ pub const AGENT_CONTEXT: &str = "agentContext";
 /// Transcribe Mac recordings while they record, so finishing only waits for the last words
 /// (`live_transcribe`).
 pub const LIVE_TRANSCRIBE: &str = "liveTranscribe";
+
+/// Fix words on the Completed island: Improve Transcript on the capture just made (`improve`).
+pub const IMPROVE_TRANSCRIPT: &str = "improveTranscript";
 
 static EXPERIMENT_OVERRIDES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -789,6 +796,14 @@ pub fn transcriber() -> Option<String> {
 pub fn hex_model() -> Option<String> {
     config()
         .hex_model
+        .map(|model| model.trim().to_owned())
+        .filter(|model| !model.is_empty())
+}
+
+/// The configured Parakeet model folder name (`parakeetModel`), if any.
+pub fn parakeet_model() -> Option<String> {
+    config()
+        .parakeet_model
         .map(|model| model.trim().to_owned())
         .filter(|model| !model.is_empty())
 }

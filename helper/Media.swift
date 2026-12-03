@@ -316,19 +316,19 @@ enum Recognizer {
 /// why in `missing` (`downloading`, `unsupported` or `failed`, with `error`) and has no text,
 /// rather than failing.
 enum Transcriber {
-  static func transcribe(_ url: URL, preferred: String? = nil) async throws -> [String: Any] {
+  static func transcribe(_ url: URL, preferred: String? = nil, names: [String] = []) async throws -> [String: Any] {
     guard let choice = await SpeechModel.choose(preferred: preferred) else {
       return missing(nil, "unsupported")
     }
     #if compiler(>=6.2)
-    if #available(macOS 26, *) { return try await analyzerTranscribe(url, choice: choice) }
+    if #available(macOS 26, *) { return try await analyzerTranscribe(url, choice: choice, names: names) }
     #endif
     return try await Recognizer.transcribe(url, choice: choice)
   }
 
   #if compiler(>=6.2)
   @available(macOS 26, *)
-  private static func analyzerTranscribe(_ url: URL, choice: SpeechChoice) async throws -> [String: Any] {
+  private static func analyzerTranscribe(_ url: URL, choice: SpeechChoice, names: [String]) async throws -> [String: Any] {
     switch await SpeechModel.status(choice).status {
     case "installed": break
     case "downloading": return missing(choice, "downloading")
@@ -357,7 +357,7 @@ enum Transcriber {
       let ordered = try await withThrowingTaskGroup(of: (Int, [[String: Any]], [[String: Any]]).self) { group in
         for (idx, item) in chunks.files.enumerated() {
           group.addTask {
-            let (segs, wrds) = try await transcribeSingle(item.url, choice: choice, offsetMs: item.offsetMs)
+            let (segs, wrds) = try await transcribeSingle(item.url, choice: choice, offsetMs: item.offsetMs, names: names)
             return (idx, segs, wrds)
           }
         }
@@ -370,13 +370,14 @@ enum Transcriber {
       segments = ordered.flatMap(\.1)
       words = ordered.flatMap(\.2)
     } else {
-      (segments, words) = try await transcribeSingle(url, choice: choice, offsetMs: 0)
+      (segments, words) = try await transcribeSingle(url, choice: choice, offsetMs: 0, names: names)
     }
     return result(choice, segments: segments, words: words)
   }
 
   @available(macOS 26, *)
-  private static func transcribeSingle(_ url: URL, choice: SpeechChoice, offsetMs: Int) async throws -> ([[String: Any]], [[String: Any]]) {
+  /// `names`, the user's approved spellings, go to the analyzer as contextual strings.
+  private static func transcribeSingle(_ url: URL, choice: SpeechChoice, offsetMs: Int, names: [String]) async throws -> ([[String: Any]], [[String: Any]]) {
     let file = try AVAudioFile(forReading: url)
     var segments: [[String: Any]] = []
     var words: [[String: Any]] = []
@@ -392,7 +393,9 @@ enum Transcriber {
       segments.append(["t0": ms(range.start) + offsetMs, "t1": ms(range.end) + offsetMs, "text": line])
     }
     let module = choice.module()
-    let analyzer = try await SpeechAnalyzer(inputAudioFile: file, modules: [module], finishAfterFile: true)
+    let context = AnalysisContext()
+    if !names.isEmpty { context.contextualStrings[.general] = names }
+    let analyzer = try await SpeechAnalyzer(inputAudioFile: file, modules: [module], analysisContext: context, finishAfterFile: true)
     if let transcriber = module as? SpeechTranscriber {
       for try await result in transcriber.results { collect(result.text, result.range) }
     } else if let transcriber = module as? DictationTranscriber {

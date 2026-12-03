@@ -607,6 +607,7 @@ impl NativePill {
             if let Pres::Completed {
                 ref label,
                 ref routes,
+                ..
             } = snapshot.pres
             {
                 let mut labels = st.model.labels;
@@ -1107,6 +1108,7 @@ impl PillRuntimeState {
             }
             ElemId::Paste => PillAction::Paste(None),
             ElemId::Inspect => PillAction::Inspect,
+            ElemId::FixWords => PillAction::FixWords,
             ElemId::Route0 => PillAction::Route(0),
             ElemId::Route1 => PillAction::Route(1),
             id => match ElemId::TOOLS.iter().find(|(t, _)| *t == id) {
@@ -1585,11 +1587,11 @@ fn emit_elem_prims(
             };
             push_sprite(out, center_text(tx), tx.uv, [fg, fg, fg, 1.0]);
         }
-        ElemId::Cancel | ElemId::Inspect => {
-            let label = if elem.id == ElemId::Cancel {
-                "Cancel"
-            } else {
-                "Inspect"
+        ElemId::Cancel | ElemId::Inspect | ElemId::FixWords => {
+            let label = match elem.id {
+                ElemId::Cancel => "Cancel",
+                ElemId::FixWords => "Fix words",
+                _ => "Inspect",
             };
             if is_glass {
                 let smoke_a = 0.20 + 0.12 * elem.hover + 0.06 * elem.press;
@@ -1840,7 +1842,7 @@ mod tests {
         seconds: f32,
         live: &LiveDraw,
     ) -> crate::model::RgbaFrame {
-        if let Pres::Completed { label, routes } = pres {
+        if let Pres::Completed { label, routes, .. } = pres {
             let mut labels = model.labels;
             labels.completed = pipelines.atlas.update_completed(label).size_pt[0];
             for (i, width) in labels.routes.iter_mut().enumerate() {
@@ -2054,6 +2056,7 @@ mod tests {
         let completed = |label: &str, routes: &[&str]| Pres::Completed {
             label: label.into(),
             routes: routes.iter().map(|r| (*r).to_owned()).collect(),
+            fix: false,
         };
         let states = [
             ("1-copied", completed("Copied", &[])),

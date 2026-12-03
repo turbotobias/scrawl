@@ -629,6 +629,7 @@ pub struct View {
     /// Show what the microphone hears while recording (`liveAudio`).
     pub live_audio: bool,
     pub transcriber: TranscriberView,
+    pub vocabulary: VocabularyView,
     pub lower_playback: bool,
     pub playback_level: u8,
     pub video_export: bool,
@@ -904,8 +905,10 @@ fn microphone_view(
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriberView {
-    /// What recordings use now: "apple", "hex" or "command".
-    pub engine: &'static str,
+    /// What recordings use now: "apple", "parakeet:<model id>", "hex" or "command".
+    pub engine: String,
+    /// Parakeet models VoiceInk downloaded, strongest first (`chosen`: the one in use).
+    pub parakeet: Vec<ModelView>,
     pub hex_title: &'static str,
     pub hex_enabled: bool,
     pub language: String,
@@ -914,6 +917,29 @@ pub struct TranscriberView {
     /// The program's file name while `transcribeCommand` is usable (read, never run); Command
     /// is offered only then.
     pub command: Option<String>,
+}
+
+/// Settings › Recording › Vocabulary (`vocabulary.json`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct VocabularyView {
+    pub names: Vec<String>,
+    /// `[heard, meant]` pairs learned from Improve Transcript.
+    pub heard: Vec<[String; 2]>,
+    pub suggested: Vec<String>,
+}
+
+impl VocabularyView {
+    fn new(vocabulary: &crate::vocabulary::Vocabulary) -> Self {
+        Self {
+            names: vocabulary.names.clone(),
+            heard: vocabulary
+                .heard
+                .iter()
+                .map(|h| [h.heard.clone(), h.meant.clone()])
+                .collect(),
+            suggested: vocabulary.suggested.iter().rev().cloned().collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1067,6 +1093,11 @@ pub enum Action {
     Grant {
         permission: Permission,
     },
+    /// Settings › Vocabulary: `add`, `remove`, `approve` or `dismiss` a name.
+    Vocab {
+        op: String,
+        name: String,
+    },
     /// Reopen Scrawl so a Screen Recording grant takes.
     Reopen,
     ShowCaptures,
@@ -1094,6 +1125,8 @@ pub enum Effect {
     Measure,
     /// The Apple Speech language changed.
     SpeechModel,
+    /// Parakeet was chosen: load its model now, before the next recording needs it.
+    Parakeet,
     Relaunch,
     Tour,
     Close,
@@ -1192,6 +1225,26 @@ impl Panel {
                 Effect::None
             }
             Action::Grant { permission } => self.grant(permission),
+            Action::Vocab { op, name } => {
+                let path = host.config_path().with_file_name("vocabulary.json");
+                let saved = crate::vocabulary::Vocabulary::update(&path, |vocabulary| {
+                    match op.as_str() {
+                        "add" | "approve" => {
+                            vocabulary.add(&name);
+                        }
+                        "remove" => {
+                            vocabulary.remove(&name);
+                        }
+                        "dismiss" => vocabulary.dismiss(&name),
+                        _ => return (false, ()),
+                    }
+                    (true, ())
+                });
+                if let Err(error) = saved {
+                    crate::capture::scrawl_log(format!("Saving the vocabulary failed: {error:#}"));
+                }
+                Effect::None
+            }
             Action::Reopen => {
                 if self.screen_relaunch() {
                     Effect::Relaunch
@@ -1299,9 +1352,21 @@ impl Panel {
                     crate::capture::scrawl_log(format!("Saving microphone failed: {error:#}"));
                 }
             }
+            // A Parakeet model is chosen as `parakeet:<folder name>`.
+            ("transcriber", serde_json::Value::String(name)) if name.starts_with("parakeet:") => {
+                let id = name.trim_start_matches("parakeet:").trim();
+                if !id.is_empty() {
+                    write("parakeetModel", id.into());
+                }
+                write("transcriber", "parakeet".into());
+                return Effect::Parakeet;
+            }
             ("transcriber", serde_json::Value::String(name)) => {
                 if let Some(engine) = crate::transcribe::Engine::parse(name) {
                     write("transcriber", engine.name().into());
+                    if engine == crate::transcribe::Engine::Parakeet {
+                        return Effect::Parakeet;
+                    }
                 }
             }
             ("hexModel", serde_json::Value::String(model)) if !model.trim().is_empty() => {
@@ -1394,6 +1459,8 @@ impl Panel {
             .and_then(crate::transcribe::Engine::parse)
             .unwrap_or_default();
         let menu = crate::transcribe::menu_state(engine, hex.as_ref(), config.hex_model.as_deref());
+        let parakeet = crate::parakeet::installed();
+        let parakeet_chosen = crate::parakeet::pick(&parakeet, config.parakeet_model.as_deref());
         let command = crate::command_transcriber::Program::load_from(&host.config_path())
             .ok()
             .map(|program| program.name());
@@ -1449,11 +1516,24 @@ impl Panel {
             lower_playback: config.lower_playback.unwrap_or(false),
             playback_level: config.recording_volume(),
             transcriber: TranscriberView {
-                engine: match engine {
-                    crate::transcribe::Engine::Command if command.is_some() => "command",
-                    _ if menu.hex_checked => "hex",
-                    _ => "apple",
+                engine: match (engine, &parakeet_chosen) {
+                    (crate::transcribe::Engine::Parakeet, Some(model)) => {
+                        format!("parakeet:{}", model.id)
+                    }
+                    (crate::transcribe::Engine::Command, _) if command.is_some() => {
+                        "command".into()
+                    }
+                    _ if menu.hex_checked => "hex".into(),
+                    _ => "apple".into(),
                 },
+                parakeet: parakeet
+                    .iter()
+                    .map(|model| ModelView {
+                        id: model.id.clone(),
+                        title: model.title.clone(),
+                        chosen: parakeet_chosen.as_ref() == Some(model),
+                    })
+                    .collect(),
                 hex_title: menu.hex_title,
                 hex_enabled: menu.hex_enabled,
                 language: crate::handoff::hex_language_from(&config),
@@ -1466,6 +1546,9 @@ impl Panel {
                     .collect(),
                 command,
             },
+            vocabulary: VocabularyView::new(&crate::vocabulary::Vocabulary::load_from(
+                &host.config_path().with_file_name("vocabulary.json"),
+            )),
             video_export: config.video_export.unwrap_or(false),
             retention: RetentionView {
                 preset: policy.preset().map(preset_id),
@@ -1763,6 +1846,10 @@ impl Session {
             }
             Effect::SpeechModel => {
                 crate::speech_model::restart();
+                Effect::None
+            }
+            Effect::Parakeet => {
+                crate::parakeet::warm();
                 Effect::None
             }
             other => other,
@@ -2683,7 +2770,7 @@ mod tests {
         let mut panel = Panel::default();
         std::fs::write(&host.path, r#"{"transcriber":"command"}"#).unwrap();
         let view = panel.view(&host).transcriber;
-        assert_eq!((view.engine, view.command), ("apple", None));
+        assert_eq!((view.engine.as_str(), view.command), ("apple", None));
 
         std::fs::write(
             &host.path,

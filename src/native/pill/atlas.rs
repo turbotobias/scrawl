@@ -137,6 +137,7 @@ pub fn measure_metrics() -> Metrics {
         processing: measure_text_pt("Processing…", HUD_TEXT, WEIGHT_SEMIBOLD, false),
         paste: measure_text_pt("Paste", HUD_TEXT, WEIGHT_SEMIBOLD, false),
         inspect: measure_text_pt("Inspect", HUD_TEXT, WEIGHT_MEDIUM, false),
+        fix: measure_text_pt("Fix words", HUD_TEXT, WEIGHT_MEDIUM, false),
         clock_000: measure_text_pt("0:00", HUD_TEXT, WEIGHT_SEMIBOLD, true),
         clock_0000: measure_text_pt("00:00", HUD_TEXT, WEIGHT_SEMIBOLD, true),
         starting: measure_text_pt(super::model::STARTING, HUD_TEXT, WEIGHT_SEMIBOLD, true),
@@ -419,6 +420,7 @@ impl GlyphAtlas {
             ("Processing…", HUD_TEXT, WEIGHT_SEMIBOLD),
             ("Paste", HUD_TEXT, WEIGHT_SEMIBOLD),
             ("Inspect", HUD_TEXT, WEIGHT_MEDIUM),
+            ("Fix words", HUD_TEXT, WEIGHT_MEDIUM),
         ] {
             let (w, h, size_pt, bytes) = rasterize_text(text, size_pt, weight, false, scale);
             let sprite = atlas.pack(w, h, size_pt, &bytes);

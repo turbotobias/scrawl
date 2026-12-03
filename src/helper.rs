@@ -34,6 +34,14 @@ fn run<T: for<'de> Deserialize<'de>>(args: &[&std::ffi::OsStr], timeout: Duratio
     run_program(&path()?, args, timeout)
 }
 
+/// Runs a helper command that prints one JSON object.
+pub fn run_json<T: for<'de> Deserialize<'de>>(
+    args: &[&std::ffi::OsStr],
+    timeout: Duration,
+) -> Result<T> {
+    run(args, timeout)
+}
+
 fn run_program<T: for<'de> Deserialize<'de>>(
     program: &Path,
     args: &[&std::ffi::OsStr],
@@ -128,10 +136,16 @@ struct Transcript {
 /// On-device transcription with measured word timings: SpeechAnalyzer on macOS 26,
 /// SFSpeechRecognizer on macOS 15. Without a speech model the transcript is empty and `missing`
 /// says why.
+/// The approved names in `vocabulary.json` go along as context.
 pub fn transcribe(audio: &Path) -> Result<TranscriptData> {
     let locale = crate::speech_model::locale_args();
     let mut args = vec![os("transcribe"), audio.as_os_str()];
     args.extend(locale.iter().map(|arg| arg.as_os_str()));
+    let names = crate::vocabulary::Vocabulary::load().spellings_file();
+    if let Some(names) = &names {
+        args.push(os("--vocabulary"));
+        args.push(names.path().as_os_str());
+    }
     let transcript: Transcript = run(&args, Duration::from_secs(180))?;
     let engine = transcript
         .engine

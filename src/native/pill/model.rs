@@ -361,10 +361,12 @@ pub enum ElemId {
     ToolLine = 20,
     ToolArrow = 21,
     ToolRect = 22,
+    /// Improve Transcript on the Completed island (`improveTranscript`).
+    FixWords = 23,
 }
 
 impl ElemId {
-    pub const COUNT: usize = 23;
+    pub const COUNT: usize = 24;
     pub const ROUTES: [ElemId; 2] = [Self::Route0, Self::Route1];
     pub const ALL: [ElemId; Self::COUNT] = [
         Self::Lead,
@@ -390,6 +392,7 @@ impl ElemId {
         Self::ToolLine,
         Self::ToolArrow,
         Self::ToolRect,
+        Self::FixWords,
     ];
     /// The tool buttons in order, with the tool each chooses (`None`: the pen).
     pub const TOOLS: [(ElemId, Option<Tool>); 4] = [
@@ -424,6 +427,7 @@ impl ElemId {
             Self::ToolLine => "tool:line",
             Self::ToolArrow => "tool:arrow",
             Self::ToolRect => "tool:box",
+            Self::FixWords => "fix-words",
         }
     }
 
@@ -475,6 +479,7 @@ impl ElemId {
             Self::ToolLine => "Line",
             Self::ToolArrow => "Arrow",
             Self::ToolRect => "Box",
+            Self::FixWords => "Fix words",
         }
     }
 }
@@ -555,10 +560,12 @@ pub enum Pres {
         has_iphone: bool,
     },
     Processing,
-    /// `routes`: the labels of sessions offered one click away, beside Paste.
+    /// `routes`: the labels of sessions offered one click away, beside Paste. `fix`: the Fix
+    /// words chip shows (`improveTranscript`).
     Completed {
         label: String,
         routes: Vec<String>,
+        fix: bool,
     },
 }
 
@@ -598,12 +605,14 @@ impl Pres {
                 Self::Completed {
                     label: a,
                     routes: ra,
+                    fix: fa,
                 },
                 Self::Completed {
                     label: b,
                     routes: rb,
+                    fix: fb,
                 },
-            ) => a == b && ra == rb,
+            ) => a == b && ra == rb && fa == fb,
             _ => false,
         }
     }
@@ -622,6 +631,7 @@ pub struct Metrics {
     pub processing: f32,
     pub paste: f32,
     pub inspect: f32,
+    pub fix: f32,
     pub clock_000: f32,
     pub clock_0000: f32,
     pub starting: f32,
@@ -644,6 +654,7 @@ impl Default for Metrics {
             processing: 78.0,
             paste: 36.0,
             inspect: 47.0,
+            fix: 60.0,
             clock_000: 29.0,
             clock_0000: 37.0,
             starting: 64.0,
@@ -824,7 +835,7 @@ pub fn layout_of(
             let w = CHIP_H + 6.0 + m.processing + CHIP_PX;
             raw.push((ElemId::Processing, w, CHIP_CORE_ROUND, 0.0, false));
         }
-        Pres::Completed { routes, .. } => {
+        Pres::Completed { routes, fix, .. } => {
             let lead_w = CHIP_H + 8.0 + labels.completed + LEAD_TRAIL;
             raw.push((ElemId::DoneLead, lead_w, CHIP_CORE_ROUND, 0.0, true));
             raw.push((ElemId::DividerLead, DIVIDER_W, 0.0, 0.0, false));
@@ -839,6 +850,15 @@ pub fn layout_of(
                 raw.push((
                     id,
                     Metrics::chip_width(labels.routes[i]),
+                    CHIP_CORE_ROUND,
+                    0.0,
+                    true,
+                ));
+            }
+            if *fix {
+                raw.push((
+                    ElemId::FixWords,
+                    Metrics::chip_width(m.fix),
                     CHIP_CORE_ROUND,
                     0.0,
                     true,
@@ -2004,6 +2024,7 @@ mod tests {
                     Pres::Completed {
                         label: "Copied".into(),
                         routes: Vec::new(),
+                        fix: false,
                     },
                 ),
                 (4.2, Pres::Hidden),
@@ -2096,6 +2117,7 @@ mod tests {
             Pres::Completed {
                 label: "Copied".into(),
                 routes: Vec::new(),
+                fix: false,
             },
         ];
 
@@ -2230,6 +2252,7 @@ mod tests {
         m.set_pres(Pres::Completed {
             label: "Copied".into(),
             routes: Vec::new(),
+            fix: false,
         });
         let done_target_w = m.r.target - m.l.target;
         let mut max_w = 0.0_f32;
@@ -2465,6 +2488,7 @@ mod tests {
         let done = Pres::Completed {
             label: "Copied".into(),
             routes: Vec::new(),
+            fix: true,
         };
         assert_eq!(tip(&done, ElemId::Paste).as_deref(), Some("Paste ⌥⇧V"));
         assert_eq!(tip(&done, ElemId::Inspect), None);

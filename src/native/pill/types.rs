@@ -54,6 +54,8 @@ pub enum PillAction {
     Finish,
     Paste(Option<[f32; 2]>),
     Inspect,
+    /// Improve Transcript on the Completed island's capture.
+    FixWords,
     DismissCompleted,
     /// A session chip on the Completed island (smart routing), by position.
     Route(usize),

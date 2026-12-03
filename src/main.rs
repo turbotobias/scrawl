@@ -21,6 +21,7 @@ mod handoff;
 mod helper;
 mod hex;
 mod icons;
+mod improve;
 mod inbox;
 mod ingest_http;
 mod keyframes;
@@ -34,6 +35,7 @@ mod native;
 mod onboarding;
 mod onboarding_window;
 mod page;
+mod parakeet;
 mod phone;
 // Lowers the output volume while recording on macOS; elsewhere a no-op.
 #[cfg_attr(not(target_os = "macos"), path = "win/playback.rs")]
@@ -54,6 +56,7 @@ mod speech_model;
 mod tracks;
 mod transcribe;
 mod ui;
+mod vocabulary;
 mod web;
 #[cfg(target_os = "windows")]
 mod win;
@@ -187,6 +190,123 @@ fn mic_list() {
     if let Some(note) = pick.note() {
         println!("{note}");
     }
+}
+
+#[derive(Subcommand)]
+enum VocabCommand {
+    /// Approved names, what was heard for them, and suggestions (default).
+    List,
+    /// Approve names, spelled as you spell them.
+    Add { names: Vec<String> },
+    /// Forget a name and what was heard for it.
+    Remove { name: String },
+    /// Turn a suggestion down for good.
+    Dismiss { name: String },
+    /// Remember that `heard` was said where `meant` was meant.
+    Heard { heard: String, meant: String },
+    /// Suggest the names in the windows of your last captures (the newest 24 wait for approval).
+    Scan {
+        #[arg(default_value_t = 100)]
+        captures: usize,
+    },
+}
+
+fn vocab_command(command: VocabCommand) -> Result<()> {
+    let mut vocabulary = vocabulary::Vocabulary::load();
+    let changed = match command {
+        VocabCommand::List => false,
+        VocabCommand::Add { names } => {
+            let mut any = false;
+            for name in &names {
+                any |= vocabulary.add(name);
+            }
+            any
+        }
+        VocabCommand::Remove { name } => vocabulary.remove(&name),
+        VocabCommand::Dismiss { name } => {
+            vocabulary.dismiss(&name);
+            true
+        }
+        VocabCommand::Heard { heard, meant } => {
+            vocabulary.add(&meant);
+            vocabulary.hear(&heard, &meant);
+            true
+        }
+        VocabCommand::Scan { captures } => {
+            let mut bundles: Vec<PathBuf> = std::fs::read_dir(handoff::default_captures_dir())?
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "scrawl"))
+                .collect();
+            let created = |path: &PathBuf| {
+                std::fs::metadata(path.join("scrawl.json"))
+                    .and_then(|meta| meta.modified())
+                    .ok()
+            };
+            bundles.sort_by_cached_key(created);
+            let mut any = false;
+            // Oldest first, so the newest names are the ones kept.
+            for dir in bundles.iter().rev().take(captures).rev() {
+                if let Ok((_, bundle)) = handoff::load_bundle(dir) {
+                    any |= vocabulary::suggest_from_screen(&bundle, &mut vocabulary);
+                }
+            }
+            any
+        }
+    };
+    if changed {
+        vocabulary.save()?;
+    }
+    println!("Names: {}", vocabulary.names.join(", "));
+    for heard in &vocabulary.heard {
+        println!("Heard \"{}\" for {}", heard.heard, heard.meant);
+    }
+    if !vocabulary.suggested.is_empty() {
+        println!("Suggested: {}", vocabulary.suggested.join(", "));
+    }
+    println!("File: {}", vocabulary::path().display());
+    Ok(())
+}
+
+fn parakeet_command(wav: Option<PathBuf>) -> Result<()> {
+    let models = parakeet::installed();
+    let chosen = parakeet::pick(&models, handoff::parakeet_model().as_deref());
+    match parakeet::models_dir() {
+        Some(dir) => println!("Models: {}", dir.display()),
+        None => println!("Models: no home folder"),
+    }
+    for model in &models {
+        let mark = if chosen.as_ref() == Some(model) {
+            "*"
+        } else {
+            " "
+        };
+        println!("{mark} {}\t{}", model.id, model.title);
+    }
+    if models.is_empty() {
+        println!("No Parakeet model found. Download one in VoiceInk (AI Models › Parakeet).");
+    }
+    println!(
+        "Next recording uses: {}",
+        match transcribe::Engine::preferred() {
+            transcribe::Engine::Parakeet => chosen
+                .as_ref()
+                .map(|m| m.title.clone())
+                .unwrap_or_else(|| format!(
+                    "{} (no Parakeet model)",
+                    transcribe::LOCAL_ENGINE_TITLE
+                )),
+            other => other.name().to_owned(),
+        }
+    );
+    if let Some(wav) = wav {
+        let model = chosen.context("No Parakeet model installed")?;
+        let transcript = parakeet::transcribe(&wav, &model, &vocabulary::Vocabulary::load())?;
+        let mut corrected = transcript.clone();
+        vocabulary::correct(&mut corrected, &vocabulary::Vocabulary::load());
+        println!("{}", corrected.text);
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -370,6 +490,27 @@ enum Command {
     Mic {
         #[command(subcommand)]
         command: MicCommand,
+    },
+    /// Fix a capture's words (select what was misheard, type what you said); names you fix are
+    /// learned for next time. `--text` applies a whole new transcript without the window.
+    Improve {
+        /// Path to a `.scrawl` bundle, or `latest`.
+        #[arg(default_value = "latest")]
+        bundle: PathBuf,
+        /// The transcript as it should read, instead of opening the window.
+        #[arg(long)]
+        text: Option<String>,
+    },
+    /// The names transcription spells your way (`~/.config/scrawl/vocabulary.json`).
+    Vocab {
+        #[command(subcommand)]
+        command: Option<VocabCommand>,
+    },
+    /// The Parakeet models VoiceInk downloaded (FluidAudio's folder) and the one Scrawl uses.
+    Parakeet {
+        /// Transcribe this WAV with the chosen model (and your vocabulary) and print the text.
+        #[arg(long)]
+        wav: Option<PathBuf>,
     },
     /// Check the Hex transcriber: is it running, which models are ready, which one Scrawl uses.
     Hex {
@@ -1388,6 +1529,13 @@ pub fn build_bundle_from_parts(
     }
     // Built: the narration kept on disk while recording (`audio::SPOOL`) has done its job.
     let _ = std::fs::remove_dir_all(bundle_dir.join(crate::audio::SPOOL));
+    // Names on screen (the app, the window title) wait in Settings › Vocabulary for approval:
+    // only for the user's own captures, never a reprocess, demo or lab bundle elsewhere.
+    if bundle_dir.starts_with(handoff::default_captures_dir()) {
+        let _ = vocabulary::Vocabulary::update(&vocabulary::path(), |words| {
+            (vocabulary::suggest_from_screen(&bundle, words), ())
+        });
+    }
 
     let finished = std::time::Instant::now();
     let select_ms = (select_only_at - started).as_millis() as u64;
@@ -2128,6 +2276,19 @@ fn main() -> Result<()> {
             TuneCommand::Reset => ui::TuneAction::Reset,
             TuneCommand::Rust => ui::TuneAction::Rust,
         }),
+        Command::Improve { bundle, text } => {
+            let outcome = match text {
+                Some(text) => Some(improve::apply(&bundle, &text)?),
+                None => improve::edit(&bundle)?,
+            };
+            match outcome {
+                Some(outcome) => println!("{}", outcome.line()),
+                None => println!("Cancelled"),
+            }
+            Ok(())
+        }
+        Command::Vocab { command } => vocab_command(command.unwrap_or(VocabCommand::List)),
+        Command::Parakeet { wav } => parakeet_command(wav),
         Command::Mic {
             command: MicCommand::List,
         } => {

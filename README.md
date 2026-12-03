@@ -850,7 +850,7 @@ Or in
 { "transcriber": "hex", "hexModel": "whisper_large_v3_turbo", "hexLanguage": "nl" }
 ```
 
-`"transcriber"` is `"apple"` (default), `"hex"` or `"command"` (below); `hexModel` defaults to the
+`"transcriber"` is `"apple"` (default), `"parakeet"`, `"hex"` or `"command"` (below); `hexModel` defaults to the
 first ready one of `parakeet_unified_en`, `parakeet_v3`, `parakeet_v2`, `whisper_large_v3_turbo`.
 Scrawl never downloads or prepares a Hex model: install it in Hex first.
 
@@ -878,6 +878,50 @@ and ignore the hint.
 - `scrawl hex status` shows whether Hex is connected, its ready models and what the next recording
   will use. `scrawl reprocess <bundle> --out … --transcriber hex|apple|command` (also
   `scrawl import`) picks an engine for one run.
+
+### Parakeet (VoiceInk's models)
+
+If VoiceInk (or anything else built on FluidAudio) has downloaded NVIDIA Parakeet models into
+`~/Library/Application Support/FluidAudio/Models`, Scrawl runs them itself on this Mac with Core ML;
+nothing needs to be running. Settings › Recording › **Transcription** lists each model, strongest
+first (Parakeet Unified, then Ultra, then TDT v3 and v2). Or in config:
+
+```json
+{ "transcriber": "parakeet", "parakeetModel": "parakeet-unified-en-0.6b" }
+```
+
+Without `parakeetModel` the strongest installed one is used. Word times come from the model's own
+frames, so spoken cues work as with Apple Speech. The first recording after choosing a model waits
+while Core ML compiles it for the Neural Engine (about half a minute, once); Scrawl warms the model
+at launch so this rarely shows. If Parakeet fails, that recording uses Apple Speech.
+`scrawl parakeet` lists the models and `scrawl parakeet --wav FILE` transcribes one file.
+
+### Your names (vocabulary)
+
+Names you use often (people, apps, projects: `Keawloon`, `FluidAudio`) are kept in
+`~/.config/scrawl/vocabulary.json` and spelled your way in every transcript:
+
+- **Parakeet** leans toward them while it decodes, only where it is already hearing the start of a
+  word, and backs out if the name doesn't fit.
+- **Apple Speech** gets them as context.
+- **Every engine's** transcript is then corrected: a heard-as pair you taught it (`key walloon` →
+  `Keawloon`), the name's letters split up (`Fluid Audio`), or a close spelling of a word that isn't
+  an everyday English word. Everyday words are never changed.
+
+Add names in Settings › Recording › **Vocabulary** or with `scrawl vocab add Keawloon`. Names in
+the recorded window's title (or a ScrawlKit app's name) show up there as suggestions to approve or
+dismiss, and `scrawl vocab scan` suggests them from your past captures; nothing is used until you
+approve it. `scrawl vocab` lists everything, `scrawl vocab heard "key walloon" Keawloon` teaches a
+pair by hand.
+
+### Improve Transcript
+
+**Improve Last Transcript…** in the menu bar (or `scrawl improve [BUNDLE]`) opens the words of the
+last capture: select what was misheard, type what you said, and Save (⌘S). The bundle's
+`summary.md`, `scrawl.json` and each keyframe's words are rewritten (unchanged words keep their
+times), the clipboard gets the fixed capture, and any name you typed is learned with what it was
+heard as, so the next transcript gets it right. With the `improveTranscript` experiment the finished
+capsule also offers **Fix words**.
 
 ### Your own model (command)
 

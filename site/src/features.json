@@ -329,6 +329,17 @@
       "docs": ["README.md#capture-controls"]
     },
     {
+      "id": "improve-transcript",
+      "group": "finish",
+      "name": "Improve Transcript",
+      "says": "Fix misheard words in the last capture (menu, scrawl improve, or the capsule's Fix words): the bundle and clipboard are rewritten and the names you type are learned for next time.",
+      "status": "experiment:improveTranscript",
+      "platforms": ["mac"],
+      "added": "2026-12-03",
+      "note": "The experiment adds the capsule's Fix words chip; the menu item and scrawl improve work without it. A capture already sent isn't sent again.",
+      "docs": ["README.md#improve-transcript", "docs/keyframes-and-text.md"]
+    },
+    {
       "id": "clipboard-image",
       "group": "finish",
       "name": "Image and text on one clipboard",
@@ -466,7 +477,7 @@
       "platforms": ["mac"],
       "note": "Windows and Linux use Parakeet on device.",
       "config": [
-        { "key": "transcriber", "value": "\"apple\" | \"hex\" | \"command\"", "does": "Which engine transcribes" },
+        { "key": "transcriber", "value": "\"apple\" | \"parakeet\" | \"hex\" | \"command\"", "does": "Which engine transcribes" },
         { "key": "appleLocale", "value": "\"zh-TW\"", "does": "Apple Speech language; absent follows the Mac" }
       ],
       "docs": ["README.md#transcription"]
@@ -493,6 +504,31 @@
         { "key": "hexLanguage", "value": "\"en\" | \"nl\" | \"auto\"", "does": "Language sent to Hex" }
       ],
       "docs": ["README.md#apple-or-hex"]
+    },
+    {
+      "id": "parakeet",
+      "group": "agent",
+      "name": "Parakeet",
+      "says": "Transcribes on this Mac with the Parakeet models VoiceInk downloaded, strongest first (Unified, then Ultra), with measured word times; falls back to Apple Speech.",
+      "status": "main",
+      "platforms": ["mac"],
+      "added": "2026-12-03",
+      "note": "Needs a model in FluidAudio's folder; Scrawl never downloads one. The first run compiles it for the Neural Engine (warmed at launch).",
+      "config": [
+        { "key": "parakeetModel", "value": "\"parakeet-unified-en-0.6b\"", "does": "Which Parakeet model; absent is the strongest installed" }
+      ],
+      "docs": ["README.md#parakeet-voiceinks-models", "docs/keyframes-and-text.md"]
+    },
+    {
+      "id": "vocabulary",
+      "group": "agent",
+      "name": "Your names, spelled right",
+      "says": "Names you approve are spelled your way in every transcript: Parakeet leans toward them, Apple Speech gets them as context, and near misses are corrected. Names on screen are suggested in Settings › Recording › Vocabulary.",
+      "status": "main",
+      "platforms": ["mac"],
+      "added": "2026-12-03",
+      "note": "Everyday English words are never rewritten. scrawl vocab lists, adds and removes names.",
+      "docs": ["README.md#your-names-vocabulary", "docs/keyframes-and-text.md", "docs/onboarding-and-settings.md"]
     },
     {
       "id": "command-transcriber",

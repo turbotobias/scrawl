@@ -460,6 +460,8 @@ enum MenuAction {
     OpenLatest,
     OpenInbox(PathBuf),
     ExportVideo,
+    /// **Improve Last Transcript…**: fix the latest capture's words.
+    ImproveTranscript,
     /// A track from **Audio of Last Capture** (its file in `tracks/`).
     UseTrack(String),
     Settings,
@@ -508,6 +510,59 @@ fn start_track_switch(file: String) {
     if spawned.is_err() {
         say(None);
         EXPORTING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Opens Improve Transcript on a capture (`latest` works) off the main thread. Once saved, the
+/// capture is copied again with its fixed words and the menu bar says what was learned.
+fn start_improve(bundle: PathBuf) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static IMPROVING: AtomicBool = AtomicBool::new(false);
+    let say = |text: Option<String>| {
+        if let Ok(mut status) = EXPORT_STATUS.lock() {
+            *status = text;
+        }
+    };
+    if IMPROVING.swap(true, Ordering::SeqCst) {
+        say(Some("Improve Transcript is already open".into()));
+        return;
+    }
+    say(Some("Improving transcript…".into()));
+    let spawned = std::thread::Builder::new()
+        .name("scrawl-improve".into())
+        .spawn(move || {
+            let result = crate::handoff::load_bundle(&bundle)
+                .and_then(|(dir, _)| crate::improve::edit(&dir).map(|outcome| (dir, outcome)));
+            IMPROVING.store(false, Ordering::SeqCst);
+            let line = match result {
+                Ok((dir, Some(outcome))) if outcome.changed => {
+                    match crate::handoff::copy_bundle_to_clipboard(&dir) {
+                        Ok(()) => Some(format!("Copied · {}", outcome.line())),
+                        Err(_) => Some(outcome.line()),
+                    }
+                }
+                Ok((_, Some(outcome))) => Some(outcome.line()),
+                Ok((_, None)) => None,
+                Err(error) => {
+                    scrawl_log(format!("Improve Transcript: {error:#}"));
+                    Some("Couldn't open the transcript".into())
+                }
+            };
+            let shown = line.clone();
+            say(line);
+            if shown.is_some() {
+                std::thread::sleep(Duration::from_secs(5));
+                // Leave a newer status (another fix, an export) alone.
+                if let Ok(mut status) = EXPORT_STATUS.lock()
+                    && *status == shown
+                {
+                    *status = None;
+                }
+            }
+        });
+    if spawned.is_err() {
+        IMPROVING.store(false, Ordering::SeqCst);
+        say(None);
     }
 }
 
@@ -874,6 +929,8 @@ pub struct ScrawlCoordinator {
     /// The Completed island's lead text for a local capture sent to a session ("Sent to …"),
     /// instead of "Copied".
     completed_note: Option<String>,
+    /// The Completed island offers Fix words (`improveTranscript`), read as it opens.
+    fix_words: bool,
     /// A smart-routed capture waiting out its undo window before it's sent; ✕ or Paste on the
     /// Completed island cancels it.
     pending_send: Option<PathBuf>,
@@ -983,6 +1040,7 @@ impl ScrawlCoordinator {
             iphone: None,
             completed_dir: None,
             completed_note: None,
+            fix_words: false,
             pending_send: None,
             routing: None,
             route_chips: Vec::new(),
@@ -2126,6 +2184,12 @@ impl ScrawlCoordinator {
     /// while the outer shell springs its width smoothly (`stiffness: 400, damping: 30` equivalent).
     fn set_island_phase(&mut self, phase: IslandPhase) {
         use crate::onboarding::Input;
+        if matches!(phase, IslandPhase::Completed { .. })
+            && !matches!(self.island_phase, IslandPhase::Completed { .. })
+        {
+            self.fix_words = cfg!(target_os = "macos")
+                && crate::handoff::experiment(crate::handoff::IMPROVE_TRANSCRIPT);
+        }
         let capture = match (self.island_phase, phase) {
             (IslandPhase::Recording, IslandPhase::Recording) => None,
             (_, IslandPhase::Recording) => Some(Input::CaptureStarted),
@@ -2375,6 +2439,7 @@ impl ScrawlCoordinator {
             IslandPhase::Completed { inbox_count, .. } => Pres::Completed {
                 label: completed_label(inbox_count, self.completed_note.as_deref()),
                 routes: self.route_chip_labels(),
+                fix: self.fix_words,
             },
         };
         PillSnapshot {
@@ -2432,6 +2497,7 @@ impl ScrawlCoordinator {
             PillAction::Finish => self.finish_recording(cx),
             PillAction::Paste(target) => self.paste_completed_bundle(target, cx),
             PillAction::Inspect => self.inspect_completed_bundle(cx),
+            PillAction::FixWords => self.fix_completed_words(cx),
             PillAction::DismissCompleted => self.dismiss_completed_bundle(cx),
             PillAction::Route(index) => self.choose_route(index, cx),
             PillAction::Tool(tool) => self.choose_tool(tool, cx),
@@ -2478,6 +2544,21 @@ impl ScrawlCoordinator {
             self.mark_handled(&dir);
         }
         self.dismiss_island(cx);
+    }
+
+    /// Fix words on the Completed island: Improve Transcript on its capture, which is then
+    /// copied again with the fixed words.
+    pub fn fix_completed_words(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.completed_dir.clone() else {
+            return;
+        };
+        // The fixed words, not these, are what should go anywhere: keep it on the clipboard.
+        self.keep_pending_send(&dir);
+        self.mark_handled(&dir);
+        self.set_island_phase(IslandPhase::Hidden);
+        self.island_opacity = 0.0;
+        start_improve(dir);
+        cx.notify();
     }
 
     pub fn inspect_completed_bundle(&mut self, cx: &mut Context<Self>) {
@@ -5964,6 +6045,7 @@ pub fn run_app(
         crate::retention::start();
         crate::recover::start();
         crate::hex::watch();
+        crate::parakeet::warm();
         crate::speech_model::ensure();
         let menu_rx = install_status_bar();
 
@@ -6075,6 +6157,9 @@ pub fn run_app(
                                     }
                                 }
                                 MenuAction::ExportVideo => start_video_export(),
+                                MenuAction::ImproveTranscript => {
+                                    start_improve(PathBuf::from("latest"))
+                                }
                                 MenuAction::UseTrack(file) => start_track_switch(file),
                                 MenuAction::Settings => {
                                     loop_coord.update(cx, |coord, _| coord.open_settings(None));

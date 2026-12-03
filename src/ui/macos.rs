@@ -425,6 +425,11 @@ objc2::define_class!(
             let _ = self.ivars().sender.try_send(MenuAction::ExportVideo);
         }
 
+        #[unsafe(method(improveTranscript:))]
+        fn improve_transcript(&self, _sender: &AnyObject) {
+            let _ = self.ivars().sender.try_send(MenuAction::ImproveTranscript);
+        }
+
         #[unsafe(method(useTrack:))]
         fn use_track(&self, sender: &NSMenuItem) {
             let file = sender
@@ -714,6 +719,7 @@ pub(super) fn install_status_bar() -> Option<flume::Receiver<MenuAction>> {
     }
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     add("Open Latest Capture", sel!(openLatest:));
+    add("Improve Last Transcript…", sel!(improveTranscript:));
     add("Export Last Capture as Video…", sel!(exportVideo:));
     if let Some(item) = menu.itemAtIndex(menu.numberOfItems() - 1) {
         item.setTag(EXPORT_VIDEO_MENU_TAG);

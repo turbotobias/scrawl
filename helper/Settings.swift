@@ -91,7 +91,10 @@ struct SettingsMicrophones: Decodable, Equatable {
 }
 
 struct SettingsTranscriber: Decodable, Equatable {
+  /// "apple", "parakeet:<model id>", "hex" or "command".
   var engine = "apple"
+  /// Parakeet models VoiceInk downloaded, strongest first.
+  var parakeet: [SettingsModelOption] = []
   var hexTitle = "Hex (not running)"
   var hexEnabled = false
   var language = "en"
@@ -123,6 +126,14 @@ struct SettingsTranscriber: Decodable, Equatable {
 struct SettingsOption: Decodable, Equatable {
   var id: String
   var label: String
+}
+
+/// Names transcripts should spell (`vocabulary.json`): approved, learned from Improve Transcript
+/// (`heard` as `[heard, meant]`), and suggested from what was on screen.
+struct SettingsVocabulary: Decodable, Equatable {
+  var names: [String] = []
+  var heard: [[String]] = []
+  var suggested: [String] = []
 }
 
 struct SettingsRetention: Decodable, Equatable {
@@ -173,6 +184,7 @@ struct SettingsState: Decodable, Equatable {
   var microphones: SettingsMicrophones?
   var liveAudio = false
   var transcriber = SettingsTranscriber()
+  var vocabulary = SettingsVocabulary()
   var videoExport = false
   var lowerPlayback = false
   var playbackLevel = 20
@@ -1037,7 +1049,8 @@ struct SettingsView: View {
   private var recording: some View {
     let t = state.transcriber
     let language = SettingsTranscriber.languageMenu(saved: t.appleLocale, speech: t.speech)
-    var engines: [(id: String, title: String, enabled: Bool)] = [("apple", "Apple Speech", true)]
+    var engines: [(id: String, title: String, enabled: Bool)] = t.parakeet.map { ("parakeet:\($0.id)", $0.title, true) }
+    engines.append(("apple", "Apple Speech", true))
     engines.append(("hex", t.hexTitle, t.hexEnabled))
     if let command = t.command { engines.append(("command", "Command (\(command))", true)) }
     let chosenModel = t.models.first(where: \.chosen)
@@ -1098,7 +1111,9 @@ struct SettingsView: View {
           HexLanguageField(model: model, language: t.language)
         }
       }
-      SettingsCaption(text: t.engine == "command"
+      SettingsCaption(text: t.engine.hasPrefix("parakeet:")
+        ? "Parakeet runs a model VoiceInk downloaded, on this Mac, and times each word. If it fails, that recording uses Apple Speech."
+        : t.engine == "command"
         ? "Command runs transcribeCommand from config.json. If it fails, that recording uses Apple Speech."
         : t.hexEnabled || t.engine == "hex"
         ? "Apple Speech times each word. Hex uses a model you have in Hex, and its word times are estimates."
@@ -1109,6 +1124,9 @@ struct SettingsView: View {
       if t.engine == "apple", t.speech?.notReady == true, let line = t.speech?.line {
         SettingsCaption(text: line)
       }
+      SettingsHeader("Vocabulary")
+      VocabularyGroup(model: model, vocabulary: state.vocabulary)
+      SettingsCaption(text: "Names every transcript spells your way. Fixing a transcript adds the names you type; names on screen show up as suggestions.")
       SettingsHeader("Experimental")
       SettingsGroup {
         SettingsRow(title: "Video export") {
@@ -1119,6 +1137,7 @@ struct SettingsView: View {
     }
     .animation(SettingsMotion.state, value: mic)
     .animation(SettingsMotion.state, value: state.microphones)
+    .animation(SettingsMotion.state, value: state.vocabulary)
   }
 
   private var storage: some View {
@@ -1721,6 +1740,16 @@ final class SettingsWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     languageUnsupported.transcriber.appleLocale = "xx-XX"
     var command = base
     command.transcriber = SettingsTranscriber(engine: "command", command: "whisper-scrawl")
+    var parakeet = base
+    parakeet.transcriber = SettingsTranscriber(engine: "parakeet:parakeet-unified-en-0.6b", parakeet: [
+      SettingsModelOption(id: "parakeet-unified-en-0.6b", title: "Parakeet Unified EN 0.6B", chosen: true),
+      SettingsModelOption(id: "parakeet-ultra", title: "Parakeet Ultra", chosen: false),
+    ])
+    parakeet.vocabulary = SettingsVocabulary(
+      names: ["Keawloon", "FluidAudio", "VoiceInk"],
+      heard: [["key walloon", "Keawloon"], ["voice ink", "VoiceInk"]],
+      suggested: ["Setyang"]
+    )
     var missing = base
     missing.permissions[0].status = "granted"
     missing.permissions[0].relaunch = true
@@ -1797,6 +1826,7 @@ final class SettingsWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
       ("recording-language-loading", .recording, languageLoading),
       ("recording-language-unsupported", .recording, languageUnsupported),
       ("recording-command", .recording, command),
+      ("recording-parakeet", .recording, parakeet),
       ("storage", .storage, base),
       ("storage-custom", .storage, storageCustom),
       ("permissions", .permissions, base),
@@ -1877,6 +1907,78 @@ private struct PlaybackLevelRow: View {
         .frame(width: 40, alignment: .trailing)
     }
     .onChange(of: level) { _, value in draft = Double(value) }
+  }
+}
+
+/// Settings › Recording › Vocabulary: a field to add a name, the approved names (with what each
+/// was misheard as), and on-screen suggestions to approve or dismiss.
+private struct VocabularyGroup: View {
+  @ObservedObject var model: SettingsModel
+  let vocabulary: SettingsVocabulary
+  @Environment(\.settingsTheme) private var theme
+  @State private var draft = ""
+  @FocusState private var focused: Bool
+
+  private var name: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var known: Bool { vocabulary.names.contains { $0.caseInsensitiveCompare(name) == .orderedSame } }
+
+  private func add() {
+    guard !name.isEmpty, !known else { return }
+    model.act("vocab", ["op": "add", "name": name])
+    draft = ""
+    focused = true
+  }
+
+  /// What `meant` was heard as, e.g. "key walloon".
+  private func misheard(_ meant: String) -> String? {
+    let heard = vocabulary.heard.filter { $0.count == 2 && $0[1] == meant }.map { "“\($0[0])”" }
+    return heard.isEmpty ? nil : "heard as " + heard.prefix(2).joined(separator: ", ")
+  }
+
+  var body: some View {
+    SettingsGroup {
+      HStack(spacing: 10) {
+        if model.rendering {
+          Text("Add a name").font(.system(size: 14)).foregroundStyle(theme.tertiary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+          TextField("Add a name, like Keawloon", text: $draft)
+            .textFieldStyle(.plain)
+            .font(.system(size: 14))
+            .focused($focused)
+            .onSubmit { add() }
+            .accessibilityLabel("Name to add")
+        }
+        SettingsButton(title: "Add", enabled: !name.isEmpty && !known) { add() }
+      }
+      .padding(.horizontal, 12)
+      .frame(height: SettingsMetrics.row)
+      ForEach(vocabulary.names, id: \.self) { name in
+        SettingsSeparator()
+        HStack(spacing: 8) {
+          Text(name).font(.system(size: 14)).foregroundStyle(theme.text)
+          if let misheard = misheard(name) {
+            Text(misheard).font(.system(size: 12)).foregroundStyle(theme.secondary).lineLimit(1)
+          }
+          Spacer(minLength: 8)
+          SettingsButton(title: "Remove") { model.act("vocab", ["op": "remove", "name": name]) }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: SettingsMetrics.row)
+      }
+      ForEach(vocabulary.suggested.prefix(8), id: \.self) { name in
+        SettingsSeparator()
+        HStack(spacing: 8) {
+          Text(name).font(.system(size: 14)).foregroundStyle(theme.secondary)
+          Text("on screen").font(.system(size: 12)).foregroundStyle(theme.tertiary)
+          Spacer(minLength: 8)
+          SettingsButton(title: "Dismiss") { model.act("vocab", ["op": "dismiss", "name": name]) }
+          SettingsButton(title: "Approve") { model.act("vocab", ["op": "approve", "name": name]) }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: SettingsMetrics.row)
+      }
+    }
   }
 }
 

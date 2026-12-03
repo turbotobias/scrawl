@@ -1,8 +1,10 @@
 //! Transcription: Apple's SpeechAnalyzer through `scrawl-helper` (measured word and segment
-//! timings), Hex when `"transcriber": "hex"` is set and Hex is connected (`crate::hex`; word
-//! times estimated), or a program of the user's when `"transcriber": "command"`
-//! (`crate::command_transcriber`). Any Hex or command trouble falls back to Apple for that
-//! recording.
+//! timings), a Parakeet model VoiceInk downloaded when `"transcriber": "parakeet"`
+//! (`crate::parakeet`; measured timings too), Hex when `"transcriber": "hex"` is set and Hex is
+//! connected (`crate::hex`; word times estimated), or a program of the user's when
+//! `"transcriber": "command"` (`crate::command_transcriber`). Any Parakeet, Hex or command
+//! trouble falls back to Apple for that recording. Whichever engine answers, the user's
+//! vocabulary corrects the result (`crate::vocabulary::correct`).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -16,6 +18,7 @@ use crate::model::TranscriptData;
 pub enum Engine {
     #[default]
     Apple,
+    Parakeet,
     Hex,
     Command,
 }
@@ -24,6 +27,7 @@ impl Engine {
     pub fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "apple" => Some(Self::Apple),
+            "parakeet" => Some(Self::Parakeet),
             "hex" => Some(Self::Hex),
             "command" => Some(Self::Command),
             _ => None,
@@ -33,6 +37,7 @@ impl Engine {
     pub fn name(self) -> &'static str {
         match self {
             Self::Apple => "apple",
+            Self::Parakeet => "parakeet",
             Self::Hex => "hex",
             Self::Command => "command",
         }
@@ -52,6 +57,7 @@ impl Engine {
             1 => Self::Apple,
             2 => Self::Hex,
             3 => Self::Command,
+            4 => Self::Parakeet,
             _ => Self::configured(),
         }
     }
@@ -67,6 +73,7 @@ pub const LOCAL_ENGINE_TITLE: &str = "Parakeet (on this PC)";
 static OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static LOGGED_NOT_CONNECTED: std::sync::Once = std::sync::Once::new();
 static LOGGED_NO_COMMAND: std::sync::Once = std::sync::Once::new();
+static LOGGED_NO_PARAKEET: std::sync::Once = std::sync::Once::new();
 
 /// What the Settings window's Transcription controls show. A Hex preference stays saved while Hex
 /// is away, but the active choice follows what recordings would really use.
@@ -124,6 +131,7 @@ pub fn set_override(engine: Engine) {
             Engine::Apple => 1,
             Engine::Hex => 2,
             Engine::Command => 3,
+            Engine::Parakeet => 4,
         },
         Ordering::Relaxed,
     );
@@ -139,10 +147,12 @@ pub fn transcribe(wav: Option<&Path>, audio: Option<&RecordedAudio>) -> Transcri
     };
     let live = audio.live.take();
     let engine = Engine::preferred();
-    run(
+    let vocabulary = crate::vocabulary::Vocabulary::load();
+    let mut transcript = run(
         engine,
         || match engine {
             Engine::Apple => Ok(None),
+            Engine::Parakeet => try_parakeet(wav, &vocabulary),
             Engine::Hex => try_hex(audio),
             Engine::Command => try_command(wav, audio),
         },
@@ -150,7 +160,28 @@ pub fn transcribe(wav: Option<&Path>, audio: Option<&RecordedAudio>) -> Transcri
             live.and_then(|live| finish_live(live, audio))
                 .unwrap_or_else(|| apple(wav))
         },
-    )
+    );
+    let fixed = crate::vocabulary::correct(&mut transcript, &vocabulary);
+    if fixed > 0 {
+        crate::capture::scrawl_log(format!("Vocabulary: {fixed} fixes"));
+    }
+    transcript
+}
+
+/// Parakeet with the configured (or strongest) installed model; `Ok(None)` without one.
+fn try_parakeet(
+    wav: &Path,
+    vocabulary: &crate::vocabulary::Vocabulary,
+) -> Result<Option<TranscriptData>> {
+    let Some(model) = crate::parakeet::chosen() else {
+        LOGGED_NO_PARAKEET.call_once(|| {
+            crate::capture::scrawl_log(format!(
+                "Parakeet preferred but no model is installed; using {LOCAL_ENGINE_TITLE}"
+            ));
+        });
+        return Ok(None);
+    };
+    crate::parakeet::transcribe(wav, &model, vocabulary).map(Some)
 }
 
 /// The transcript made while recording, or `None` (logged) to transcribe the WAV instead.
@@ -188,6 +219,7 @@ fn run(
 ) -> TranscriptData {
     let name = match engine {
         Engine::Apple => return apple(),
+        Engine::Parakeet => "Parakeet",
         Engine::Hex => "Hex",
         Engine::Command => "Command",
     };
@@ -280,6 +312,8 @@ mod tests {
         assert_eq!(Engine::parse("hex"), Some(Engine::Hex));
         assert_eq!(Engine::parse(" Apple "), Some(Engine::Apple));
         assert_eq!(Engine::parse("Command"), Some(Engine::Command));
+        assert_eq!(Engine::parse("parakeet"), Some(Engine::Parakeet));
+        assert_eq!(Engine::Parakeet.name(), "parakeet");
         assert_eq!(Engine::parse("whisper"), None);
         assert_eq!(Engine::default(), Engine::Apple);
     }

@@ -3,9 +3,11 @@
 //   scrawl-helper devices                               cabled iPhones/iPads (USB registry) as JSON
 //   scrawl-helper mirror --out FILE.mov [--device ID] [--microphone UID --microphone-name NAME | --no-microphone]
 //                                                       live mirror window + native recording (JSON lines)
-//   scrawl-helper transcribe FILE [--locale ID]          SpeechAnalyzer transcript with word timings
+//   scrawl-helper transcribe FILE [--locale ID] [--vocabulary FILE]   SpeechAnalyzer transcript with word timings, names as context
 //   scrawl-helper transcribe-stream [--locale ID] [--volatile [--fast]]   the same while recording: PCM on stdin, JSON lines (LiveTranscribe.swift)
 //   scrawl-helper speech-model [--install] [--locale ID] the speech model's status; install it (JSON lines)
+//   scrawl-helper parakeet FILE --model DIR [--vocabulary FILE]   a FluidAudio Parakeet model's transcript, names spelled (Parakeet.swift)
+//   scrawl-helper parakeet --warm --model DIR            loads the model once so the Neural Engine has it compiled
 //   scrawl-helper frames MOVIE --out-dir DIR (--every MS | --at MS,MS…) [--max-edge PX]
 //   scrawl-helper audio MOVIE OUT.wav                   16 kHz mono PCM of every audio track, mixed
 //   scrawl-helper probe MOVIE                           duration and video size
@@ -17,6 +19,7 @@
 //   scrawl-helper permission-panel --permission P [--from X,Y,W,H]   drag-to-allow card (PermissionPanel.swift)
 //   scrawl-helper onboarding [--shortcut L] [--render DIR]   the welcome window (Onboarding.swift)
 //   scrawl-helper settings [--pane P] [--render DIR]         the Settings window (Settings.swift)
+//   scrawl-helper transcript-editor [--render PNG]          Improve Transcript: fix words, JSON in and out (TranscriptEditor.swift)
 //
 // Every timestamp in the output is integer milliseconds. Scrawl drives the long-running
 // `mirror` command over stdin (`stop`, `cancel`) and reads its events from stdout.
@@ -91,6 +94,12 @@ func option(_ name: String, in arguments: [String]) -> String? {
   return arguments[index + 1]
 }
 
+/// The names in a `--vocabulary` file, one per line.
+func vocabulary(_ path: String?) -> [String] {
+  guard let path, let text = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
+  return text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+}
+
 /// Runs async work from a synchronous entry point, keeping the main queue free for AVFoundation.
 func runAsync(_ body: @escaping () async throws -> Void) -> Never {
   Task {
@@ -123,11 +132,24 @@ case "bluetooth-connect":
   emit(Bluetooth.connect(address: arguments[1]))
 case "transcribe":
   guard arguments.count >= 2 else { fail("transcribe needs a file") }
-  runAsync { emit(try await Transcriber.transcribe(URL(filePath: arguments[1]), preferred: option("--locale", in: arguments))) }
+  let names = vocabulary(option("--vocabulary", in: arguments))
+  runAsync { emit(try await Transcriber.transcribe(URL(filePath: arguments[1]), preferred: option("--locale", in: arguments), names: names)) }
 case "transcribe-stream":
   let volatile = arguments.contains("--volatile")
   let fast = arguments.contains("--fast")
   runAsync { try await LiveTranscriber.run(preferred: option("--locale", in: arguments), volatile: volatile, fast: fast) }
+case "parakeet":
+  guard let model = option("--model", in: arguments) else { fail("parakeet needs FILE --model DIR or --warm --model DIR") }
+  if arguments.contains("--warm") {
+    do { emit(try Parakeet.warm(model: URL(filePath: model))) } catch { fail(error.localizedDescription) }
+    exit(0)
+  }
+  guard arguments.count >= 4, !arguments[1].hasPrefix("--") else { fail("parakeet needs FILE --model DIR") }
+  let names = vocabulary(option("--vocabulary", in: arguments))
+  do { emit(try Parakeet.transcribe(URL(filePath: arguments[1]), model: URL(filePath: model), vocabulary: names)) } catch { fail(error.localizedDescription) }
+  exit(0)
+case "transcript-editor":
+  TranscriptEditor.run(arguments: arguments)
 case "speech-model":
   let install = arguments.contains("--install")
   runAsync { await SpeechModel.run(install: install, preferred: option("--locale", in: arguments)) }
@@ -176,5 +198,5 @@ case "qr":
   }
   emit(["qr": qr])
 default:
-  fail("usage: scrawl-helper devices|mirror|bluetooth-connect|transcribe|transcribe-stream|speech-model|frames|audio|probe|export|shrink|permission-panel|permissions|sck-probe|onboarding|settings|qr …")
+  fail("usage: scrawl-helper devices|mirror|bluetooth-connect|transcribe|transcribe-stream|parakeet|speech-model|frames|audio|probe|export|shrink|permission-panel|permissions|sck-probe|onboarding|settings|transcript-editor|qr …")
 }
