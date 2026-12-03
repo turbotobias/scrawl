@@ -31,6 +31,31 @@ struct ExportPlan: Decodable {
   var crop: [Double]
   var camera: [[Double]]?
   var ink: Ink
+  /// The part of the video kept (video clock); absent means all of it.
+  var startMs: Int?
+  var endMs: Int?
+  var cursor: Pointer?
+  var frame: Frame?
+
+  /// Studio's drawn pointer: rows `[t, x, y, shape, alpha, scale]`.
+  struct Pointer: Decodable {
+    var shapes: [PointerShape]
+    var frames: [[Double]]
+    var ptPx: Double
+    var size: Double
+  }
+  struct PointerShape: Decodable {
+    var file: String
+    var size: [Double]
+    var hotspot: [Double]
+  }
+  /// The picture inset on a wallpaper (output pixels, top-left origin).
+  struct Frame: Decodable {
+    var inset: [Double]
+    var radius: Double
+    var shadow: Bool
+    var colors: [[Double]]
+  }
 
   struct Ink: Decodable {
     var k: Double
@@ -78,19 +103,226 @@ struct ExportView {
   let sourceW: Double, sourceH: Double
   let originX: Double, originY: Double
   let scaleX: Double, scaleY: Double
+  /// Where the picture's top-left corner is in the output.
+  let offsetX: Double, offsetY: Double
   var scale: Double { (scaleX + scaleY) / 2 }
 
-  init(sourceW: Double, sourceH: Double, rect: [Double], outW: Double, outH: Double) {
+  init(sourceW: Double, sourceH: Double, rect: [Double], outW: Double, outH: Double, offsetX: Double = 0, offsetY: Double = 0) {
     self.sourceW = sourceW
     self.sourceH = sourceH
     originX = rect[0] * sourceW
     originY = rect[1] * sourceH
     scaleX = outW / max(1, (rect[2] - rect[0]) * sourceW)
     scaleY = outH / max(1, (rect[3] - rect[1]) * sourceH)
+    self.offsetX = offsetX
+    self.offsetY = offsetY
   }
 
   func point(_ x: Double, _ y: Double) -> CGPoint {
-    CGPoint(x: (x * sourceW - originX) * scaleX, y: (y * sourceH - originY) * scaleY)
+    CGPoint(x: (x * sourceW - originX) * scaleX + offsetX, y: (y * sourceH - originY) * scaleY + offsetY)
+  }
+}
+
+/// Draws one frame of a plan: the camera's view of the recording, set on its wallpaper with
+/// rounded corners and a shadow, then the ink and the drawn pointer. Export renders it at full
+/// size into the encoder's buffers; Studio's preview at `scale` through AVPlayer.
+final class PlanRenderer: @unchecked Sendable {
+  let plan: ExportPlan
+  let scale: Double
+  let width: Double, height: Double
+  /// The picture's rectangle in the output, top-left origin.
+  let inset: CGRect
+  let radius: Double
+  private let wallpaper: CIImage?
+  private let shadow: CIImage?
+  private let mask: CIImage?
+  private let pointerImages: [CGImage?]
+
+  init(plan: ExportPlan, scale: Double = 1) {
+    self.plan = plan
+    self.scale = scale
+    width = (Double(plan.width) * scale).rounded()
+    height = (Double(plan.height) * scale).rounded()
+    let canvas = CGRect(x: 0, y: 0, width: width, height: height)
+    if let frame = plan.frame, frame.inset.count == 4 {
+      inset = CGRect(x: frame.inset[0] * scale, y: frame.inset[1] * scale, width: frame.inset[2] * scale, height: frame.inset[3] * scale)
+      radius = frame.radius * scale
+      let ciInset = CGRect(x: inset.minX, y: height - inset.maxY, width: inset.width, height: inset.height)
+      func color(_ c: [Double]) -> CIColor {
+        CIColor(red: c.count > 0 ? c[0] : 0, green: c.count > 1 ? c[1] : 0, blue: c.count > 2 ? c[2] : 0)
+      }
+      let gradient = CIFilter(name: "CILinearGradient", parameters: [
+        "inputPoint0": CIVector(x: 0, y: height),
+        "inputPoint1": CIVector(x: width, y: 0),
+        "inputColor0": color(frame.colors.first ?? [0, 0, 0]),
+        "inputColor1": color(frame.colors.last ?? [0, 0, 0]),
+      ])?.outputImage?.cropped(to: canvas)
+      let rounded = CIFilter(name: "CIRoundedRectangleGenerator", parameters: [
+        "inputExtent": CIVector(cgRect: ciInset),
+        "inputRadius": radius,
+        "inputColor": CIColor.white,
+      ])?.outputImage
+      mask = rounded
+      let short = min(width, height)
+      if frame.shadow, let rounded {
+        let dark = rounded.applyingFilter("CIColorMatrix", parameters: [
+          "inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+          "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+          "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+          "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.42),
+        ])
+        shadow = dark.clampedToExtent()
+          .applyingGaussianBlur(sigma: short * 0.022)
+          .cropped(to: dark.extent.insetBy(dx: -short * 0.08, dy: -short * 0.08))
+          .transformed(by: CGAffineTransform(translationX: 0, y: -short * 0.012))
+          .cropped(to: canvas)
+      } else {
+        shadow = nil
+      }
+      wallpaper = gradient
+    } else {
+      inset = canvas
+      radius = 0
+      wallpaper = nil
+      shadow = nil
+      mask = nil
+    }
+    pointerImages = (plan.cursor?.shapes ?? []).map { shape in
+      guard let image = NSImage(contentsOfFile: shape.file) else { return nil }
+      var rect = CGRect(origin: .zero, size: image.size)
+      return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    }
+  }
+
+  var startMs: Double { Double(plan.startMs ?? 0) }
+  var endMs: Double { Double(plan.endMs ?? plan.durationMs) }
+
+  func cameraRect(at ms: Double) -> [Double] {
+    guard let keys = plan.camera, !keys.isEmpty else { return plan.crop }
+    var lo = 0, hi = keys.count - 1
+    if ms <= keys[0][0] { return Array(keys[0][1...4]) }
+    if ms >= keys[hi][0] { return Array(keys[hi][1...4]) }
+    while lo < hi - 1 {
+      let mid = (lo + hi) / 2
+      if keys[mid][0] <= ms { lo = mid } else { hi = mid }
+    }
+    let (a, b) = (keys[lo], keys[hi])
+    let f = (ms - a[0]) / max(1e-6, b[0] - a[0])
+    return (1...4).map { a[$0] + (b[$0] - a[$0]) * f }
+  }
+
+  func view(sourceW: Double, sourceH: Double, ms: Double) -> ExportView {
+    ExportView(sourceW: sourceW, sourceH: sourceH, rect: cameraRect(at: ms),
+               outW: inset.width, outH: inset.height, offsetX: inset.minX, offsetY: inset.minY)
+  }
+
+  /// The camera's view of `source` set on the wallpaper (Core Image, y up).
+  func picture(_ source: CIImage, sourceW: Double, sourceH: Double, ms: Double) -> CIImage {
+    let rect = cameraRect(at: ms)
+    let view = view(sourceW: sourceW, sourceH: sourceH, ms: ms)
+    let ciInset = CGRect(x: inset.minX, y: height - inset.maxY, width: inset.width, height: inset.height)
+    // Core Image has y up: the rectangle's bottom edge is `sh - y1`.
+    var image = source
+      .transformed(by: CGAffineTransform(translationX: -source.extent.minX - view.originX, y: -source.extent.minY - (sourceH - rect[3] * sourceH)))
+      .transformed(by: CGAffineTransform(scaleX: view.scaleX, y: view.scaleY))
+      .cropped(to: CGRect(x: 0, y: 0, width: inset.width, height: inset.height))
+      .transformed(by: CGAffineTransform(translationX: ciInset.minX, y: ciInset.minY))
+    guard let wallpaper else { return image }
+    if let mask {
+      image = image.applyingFilter("CIBlendWithMask", parameters: [
+        kCIInputBackgroundImageKey: CIImage.empty(),
+        kCIInputMaskImageKey: mask,
+      ])
+    }
+    var under = wallpaper
+    if let shadow { under = shadow.composited(over: under) }
+    return image.composited(over: under).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+  }
+
+  /// The ink and the pointer, into a top-left-origin context the size of the output.
+  func drawOverlay(_ ctx: CGContext, view: ExportView, ms: Double) {
+    ctx.saveGState()
+    if radius > 0 {
+      ctx.addPath(CGPath(roundedRect: inset, cornerWidth: radius, cornerHeight: radius, transform: nil))
+      ctx.clip()
+    } else if plan.frame != nil {
+      ctx.clip(to: inset)
+    }
+    ExportInk.draw(ctx, t: ms, view: view, ink: plan.ink)
+    drawPointer(ctx, view: view, ms: ms)
+    ctx.restoreGState()
+  }
+
+  /// The pointer row at `ms`, interpolated (rows are thinned to where something changes).
+  func pointer(at ms: Double) -> (x: Double, y: Double, shape: Int, alpha: Double, scale: Double)? {
+    guard let rows = plan.cursor?.frames, let first = rows.first, first.count >= 6 else { return nil }
+    if ms <= first[0] { return (first[1], first[2], Int(first[3]), first[4], first[5]) }
+    var lo = 0, hi = rows.count - 1
+    if ms >= rows[hi][0] { let r = rows[hi]; return (r[1], r[2], Int(r[3]), r[4], r[5]) }
+    while lo < hi - 1 {
+      let mid = (lo + hi) / 2
+      if rows[mid][0] <= ms { lo = mid } else { hi = mid }
+    }
+    let (a, b) = (rows[lo], rows[hi])
+    let f = (ms - a[0]) / max(1e-6, b[0] - a[0])
+    func mix(_ i: Int) -> Double { a[i] + (b[i] - a[i]) * f }
+    return (mix(1), mix(2), Int(a[3]), mix(4), mix(5))
+  }
+
+  private func drawPointer(_ ctx: CGContext, view: ExportView, ms: Double) {
+    guard let cursor = plan.cursor, let p = pointer(at: ms), p.alpha > 0.01 else { return }
+    let tip = view.point(p.x, p.y)
+    let k = cursor.ptPx * view.scale * cursor.size * p.scale
+    ctx.saveGState()
+    ctx.setAlpha(p.alpha)
+    if p.shape >= 0, p.shape < cursor.shapes.count, let image = pointerImages[p.shape] {
+      let shape = cursor.shapes[p.shape]
+      let rect = CGRect(x: tip.x - shape.hotspot[0] * k, y: tip.y - shape.hotspot[1] * k,
+                        width: shape.size[0] * k, height: shape.size[1] * k)
+      ctx.interpolationQuality = .high
+      ctx.translateBy(x: rect.minX, y: rect.maxY)
+      ctx.scaleBy(x: 1, y: -1)
+      ctx.draw(image, in: CGRect(origin: .zero, size: rect.size))
+    } else {
+      // The classic arrow, tip at the hot spot, 17 points tall.
+      let path = CGMutablePath()
+      let pts: [(Double, Double)] = [(0, 0), (0, 16), (4, 12.5), (6.8, 18.5), (9.4, 17.4), (6.7, 11.6), (11.8, 11.6)]
+      path.move(to: CGPoint(x: tip.x, y: tip.y))
+      for (x, y) in pts.dropFirst() { path.addLine(to: CGPoint(x: tip.x + x * k, y: tip.y + y * k)) }
+      path.closeSubpath()
+      ctx.addPath(path)
+      ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+      ctx.setStrokeColor(CGColor(gray: 1, alpha: 1))
+      ctx.setLineWidth(1.2 * k)
+      ctx.setLineJoin(.round)
+      ctx.drawPath(using: .fillStroke)
+    }
+    ctx.restoreGState()
+  }
+
+  /// One finished frame as a Core Image image (the preview).
+  func frame(source: CIImage, ms: Double) -> CIImage {
+    let (sw, sh) = (source.extent.width, source.extent.height)
+    var image = picture(source, sourceW: sw, sourceH: sh, ms: ms)
+    let (w, h) = (Int(width), Int(height))
+    guard plan.cursor != nil || hasInk(at: ms),
+          let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    else { return image }
+    ctx.translateBy(x: 0, y: height)
+    ctx.scaleBy(x: 1, y: -1)
+    ctx.setShouldAntialias(true)
+    drawOverlay(ctx, view: view(sourceW: sw, sourceH: sh, ms: ms), ms: ms)
+    if let overlay = ctx.makeImage() {
+      image = CIImage(cgImage: overlay).composited(over: image)
+    }
+    return image
+  }
+
+  private func hasInk(at ms: Double) -> Bool {
+    let ink = plan.ink
+    return !ink.strokes.isEmpty || !ink.pins.isEmpty || !ink.lasers.isEmpty || !ink.ripples.isEmpty || !ink.trails.isEmpty
   }
 }
 
@@ -297,6 +529,7 @@ enum ExportInk {
 
 final class ExportFrames: @unchecked Sendable {
   let plan: ExportPlan
+  let renderer: PlanRenderer
   let reader: AVAssetReader
   let output: AVAssetReaderTrackOutput
   let writerInput: AVAssetWriterInput
@@ -316,7 +549,8 @@ final class ExportFrames: @unchecked Sendable {
     self.output = output
     self.writerInput = writerInput
     self.adaptor = adaptor
-    total = Int((Double(plan.durationMs) * Double(plan.fps) / 1000).rounded(.up))
+    renderer = PlanRenderer(plan: plan)
+    total = Int(((renderer.endMs - renderer.startMs) * Double(plan.fps) / 1000).rounded(.up))
     advance()
   }
 
@@ -331,20 +565,6 @@ final class ExportFrames: @unchecked Sendable {
     pending = (buffer, CMSampleBufferGetPresentationTimeStamp(sample).seconds * 1000)
   }
 
-  func cameraRect(at ms: Double) -> [Double] {
-    guard let keys = plan.camera, !keys.isEmpty else { return plan.crop }
-    var lo = 0, hi = keys.count - 1
-    if ms <= keys[0][0] { return Array(keys[0][1...4]) }
-    if ms >= keys[hi][0] { return Array(keys[hi][1...4]) }
-    while lo < hi - 1 {
-      let mid = (lo + hi) / 2
-      if keys[mid][0] <= ms { lo = mid } else { hi = mid }
-    }
-    let (a, b) = (keys[lo], keys[hi])
-    let f = (ms - a[0]) / max(1e-6, b[0] - a[0])
-    return (1...4).map { a[$0] + (b[$0] - a[$0]) * f }
-  }
-
   /// Appends frames while the encoder wants them. Returns when finished or the input is full.
   func pump(done: () -> Void) {
     while writerInput.isReadyForMoreMediaData {
@@ -353,7 +573,7 @@ final class ExportFrames: @unchecked Sendable {
         done()
         return
       }
-      let ms = Double(tick) * 1000 / Double(plan.fps)
+      let ms = renderer.startMs + Double(tick) * 1000 / Double(plan.fps)
       while let next = pending, next.1 <= ms + 0.5 {
         current = next.0
         advance()
@@ -386,13 +606,7 @@ final class ExportFrames: @unchecked Sendable {
   private func render(source: CVPixelBuffer, into out: CVPixelBuffer, ms: Double) {
     let sw = Double(CVPixelBufferGetWidth(source)), sh = Double(CVPixelBufferGetHeight(source))
     let (ow, oh) = (Double(plan.width), Double(plan.height))
-    let rect = cameraRect(at: ms)
-    let view = ExportView(sourceW: sw, sourceH: sh, rect: rect, outW: ow, outH: oh)
-    // Core Image has y up: the rectangle's bottom edge is `sh - y1`.
-    let image = CIImage(cvPixelBuffer: source)
-      .transformed(by: CGAffineTransform(translationX: -view.originX, y: -(sh - rect[3] * sh)))
-      .transformed(by: CGAffineTransform(scaleX: view.scaleX, y: view.scaleY))
-      .cropped(to: CGRect(x: 0, y: 0, width: ow, height: oh))
+    let image = renderer.picture(CIImage(cvPixelBuffer: source), sourceW: sw, sourceH: sh, ms: ms)
     ci.render(image, to: out, bounds: CGRect(x: 0, y: 0, width: ow, height: oh), colorSpace: space709)
     CVBufferSetAttachment(out, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
     CVBufferSetAttachment(out, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
@@ -408,7 +622,7 @@ final class ExportFrames: @unchecked Sendable {
     ctx.translateBy(x: 0, y: oh)
     ctx.scaleBy(x: 1, y: -1)
     ctx.setShouldAntialias(true)
-    ExportInk.draw(ctx, t: ms, view: view, ink: plan.ink)
+    renderer.drawOverlay(ctx, view: renderer.view(sourceW: sw, sourceH: sh, ms: ms), ms: ms)
   }
 }
 
@@ -425,6 +639,10 @@ enum Exporter {
     guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else { throw HelperError("The recording has no video") }
 
     let reader = try AVAssetReader(asset: asset)
+    if let start = plan.startMs, let end = plan.endMs, start > 0 || end < plan.durationMs {
+      // From a little before the start, so the first frame shown is the one on screen then.
+      reader.timeRange = CMTimeRange(start: cm(max(0, start - 2000)), end: cm(end))
+    }
     let videoOut = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
       kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
     ])
@@ -544,7 +762,7 @@ enum Exporter {
     guard writer.status == .completed else { throw HelperError(writer.error?.localizedDescription ?? "Writing the movie failed") }
 
     let written = try await AVURLAsset(url: outURL).load(.duration).seconds
-    let expected = Double(plan.durationMs) / 1000
+    let expected = Double((plan.endMs ?? plan.durationMs) - (plan.startMs ?? 0)) / 1000
     guard abs(written - expected) < 0.25 else {
       try? FileManager.default.removeItem(at: outURL)
       throw HelperError(String(format: "The export is %.2f s long, the recording %.2f s", written, expected))

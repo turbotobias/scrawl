@@ -27,7 +27,9 @@ use serde::{Deserialize, Serialize};
 use crate::autocrop::Rect;
 use crate::model::{InteractionEvent, ScrawlBundle};
 
-use self::camera::{CameraKey, Focus};
+#[cfg(test)]
+use self::camera::CameraKey;
+use self::camera::Focus;
 use self::crop::CropArg;
 
 #[derive(Clone, Debug)]
@@ -43,6 +45,9 @@ pub struct Options {
     pub fps: Option<u32>,
     /// Run the encode at utility priority (the app, so a recording in progress isn't hurt).
     pub background: bool,
+    /// A Studio edit: its settings decide the size, camera, pointer, frame and trim instead of
+    /// `size`, `zoom` and `fps`.
+    pub studio: Option<crate::studio::Doc>,
 }
 
 impl Default for Options {
@@ -57,6 +62,7 @@ impl Default for Options {
             hevc: false,
             fps: None,
             background: false,
+            studio: None,
         }
     }
 }
@@ -86,22 +92,62 @@ pub fn default_output(bundle_dir: &Path) -> PathBuf {
         .join(format!("{name}.mp4"))
 }
 
-#[derive(Serialize)]
+/// What the helper renders: the same for an export and for the Studio editor's preview.
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Plan<'a> {
-    video: &'a Path,
-    out: &'a Path,
-    audio: Option<&'a Path>,
-    audio_start_ms: u64,
-    audio_length_ms: u64,
-    width: u32,
-    height: u32,
-    fps: u32,
-    codec: &'a str,
-    duration_ms: u64,
-    crop: Rect,
-    camera: Option<Vec<[f64; 5]>>,
-    ink: &'a ink::InkPlan,
+pub struct Plan {
+    pub video: PathBuf,
+    pub out: PathBuf,
+    pub audio: Option<PathBuf>,
+    pub audio_start_ms: u64,
+    pub audio_length_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: &'static str,
+    pub duration_ms: u64,
+    /// The part of the video kept, video-clock ms (`0..duration_ms` untrimmed).
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub crop: Rect,
+    pub camera: Option<Vec<[f64; 5]>>,
+    pub ink: ink::InkPlan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<CursorPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<FramePlan>,
+}
+
+/// The drawn pointer (`studio::cursor::frames`).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorPlan {
+    pub shapes: Vec<CursorShape>,
+    /// `[t, x, y, shape, alpha, scale]`, video clock.
+    pub frames: Vec<[f64; 6]>,
+    /// Recording pixels per point, to size the shapes.
+    pub pt_px: f64,
+    /// Times the size it was on screen.
+    pub size: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorShape {
+    pub file: PathBuf,
+    pub size: [f32; 2],
+    pub hotspot: [f32; 2],
+}
+
+/// The picture inset on a wallpaper, in output pixels.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FramePlan {
+    /// `[x, y, w, h]`, top-left origin.
+    pub inset: [f64; 4],
+    pub radius: f64,
+    pub shadow: bool,
+    pub colors: [[f32; 3]; 2],
 }
 
 /// What the helper's `export` reports when it is done.
@@ -172,118 +218,242 @@ pub fn focuses(bundle: &ScrawlBundle) -> Vec<Focus> {
     out
 }
 
+/// The cursor path on the video's clock: the Studio track when there is one (60 Hz), else the
+/// bundle's log.
+fn cursor_path(
+    bundle: &ScrawlBundle,
+    track: Option<&crate::studio::cursor::Track>,
+) -> Vec<(u64, f32, f32)> {
+    let offset = bundle.video_offset_ms;
+    match track {
+        Some(track) => track
+            .samples
+            .iter()
+            .filter(|s| s.0 >= offset)
+            .map(|s| (s.0 - offset, s.1, s.2))
+            .collect(),
+        None => bundle
+            .cursor
+            .iter()
+            .filter(|c| c.0 >= offset)
+            .map(|c| (c.0 - offset, c.1, c.2))
+            .collect(),
+    }
+}
+
+/// Clicks on the video's clock.
+fn clicks(bundle: &ScrawlBundle) -> Vec<(u64, f32, f32)> {
+    let offset = bundle.video_offset_ms;
+    bundle
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            InteractionEvent::Click { t, x, y, .. } if *t >= offset => Some((*t - offset, *x, *y)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Scrolls on the video's clock.
+fn scrolls(bundle: &ScrawlBundle) -> Vec<u64> {
+    let offset = bundle.video_offset_ms;
+    bundle
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            InteractionEvent::Scroll { t, .. } if *t >= offset => Some(*t - offset),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The camera path for `bundle` inside `crop`, as `[t, x0, y0, x1, y1]` rows.
+#[cfg(test)]
 pub fn camera_rows(
     bundle: &ScrawlBundle,
     crop: Rect,
     video_px: (u32, u32),
     duration_ms: u64,
 ) -> Vec<CameraKey> {
-    let offset = bundle.video_offset_ms;
     let focuses = focuses(bundle);
-    let cursor: Vec<(u64, f32, f32)> = bundle
-        .cursor
-        .iter()
-        .filter(|c| c.0 >= offset)
-        .map(|c| (c.0 - offset, c.1, c.2))
-        .collect();
+    let cursor = cursor_path(bundle, None);
     camera::plan(&camera::Input {
         duration_ms,
         crop,
         aspect: video_px.0 as f32 / video_px.1.max(1) as f32,
+        out_aspect: None,
         focuses: &focuses,
         cursor: &cursor,
+        scrolls: &[],
     })
 }
 
-/// Exports `bundle` (in `dir`), reporting progress `0.0..=1.0`.
-pub fn export(
-    dir: &Path,
+/// A bundle's recording, read once: what every plan for it starts from.
+pub struct Source {
+    pub dir: PathBuf,
+    pub video: PathBuf,
+    pub probe: crate::helper::Probe,
+    pub video_px: (u32, u32),
+    /// The audio file, where in it the video starts, and how much of it lines up.
+    audio: Option<(PathBuf, u64, u64)>,
+    pub track: Option<crate::studio::cursor::Track>,
+}
+
+impl Source {
+    pub fn open(dir: &Path, bundle: &ScrawlBundle) -> Result<Self> {
+        let video = match &bundle.video {
+            Some(name) => dir.join(name),
+            None => dir.join("recording.mp4"),
+        };
+        if !video.is_file() {
+            bail!(
+                "{}",
+                crate::retention::missing_media_reason(dir)
+                    .unwrap_or_else(|| format!("This bundle has no video ({})", video.display()))
+            );
+        }
+        let probe = crate::helper::probe(&video).context("Could not read the recording's video")?;
+        ensure!(
+            probe.width > 0 && probe.height > 0 && probe.duration_ms > 0,
+            "The recording has no video"
+        );
+        // The audio: an iPhone movie's own track (full quality, on the movie's clock), else
+        // `audio.wav`, which Scrawl records from the bundle's start, `video_offset_ms` before
+        // the video's.
+        let wav = bundle
+            .audio
+            .as_ref()
+            .map(|name| dir.join(name))
+            .filter(|p| p.is_file());
+        let audio = if bundle.source.as_deref() == Some("iphone") && probe.audio_tracks > 0 {
+            Some((video.clone(), 0, probe.duration_ms))
+        } else if let Some(wav) = wav {
+            let wav_ms = wav_duration_ms(&wav)?;
+            crop::audio_window(bundle.video_offset_ms, probe.duration_ms, wav_ms)
+                .map(|(start, length)| (wav, start, length))
+        } else {
+            None
+        };
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            video_px: (probe.width, probe.height),
+            video,
+            probe,
+            audio,
+            track: crate::studio::cursor::Track::load(dir),
+        })
+    }
+}
+
+/// A plan and what it was built from.
+pub struct Built {
+    pub plan: Plan,
+    pub crop: Rect,
+    pub camera_moves: bool,
+    /// The zooms a Studio plan uses, as its timeline shows them.
+    pub zooms: Vec<crate::studio::Placed>,
+}
+
+/// Decides the whole picture for `source` with `options`, writing to `out`.
+pub fn build(
+    source: &Source,
     bundle: &ScrawlBundle,
     options: &Options,
-    progress: &mut dyn FnMut(f32),
-) -> Result<Exported> {
-    let video = match &bundle.video {
-        Some(name) => dir.join(name),
-        None => dir.join("recording.mp4"),
-    };
-    if !video.is_file() {
-        bail!(
-            "{}",
-            crate::retention::missing_media_reason(dir)
-                .unwrap_or_else(|| format!("This bundle has no video ({})", video.display()))
-        );
-    }
-    let probe = crate::helper::probe(&video).context("Could not read the recording's video")?;
-    ensure!(
-        probe.width > 0 && probe.height > 0 && probe.duration_ms > 0,
-        "The recording has no video"
-    );
-    let video_px = (probe.width, probe.height);
-
+    out: &Path,
+) -> Result<Built> {
+    let video_px = source.video_px;
+    let duration_ms = source.probe.duration_ms;
     let crop = crop::resolve(options.crop, bundle, video_px)?;
     let crop_px = (
         (crop[2] - crop[0]) * video_px.0 as f32,
         (crop[3] - crop[1]) * video_px.1 as f32,
     );
-    let (width, height) = crop::output_size(crop_px, options.size)?;
-    let nominal = if probe.fps > 0.0 { probe.fps } else { 30.0 };
-    let fps = match options.fps {
-        Some(fps) => crop::validate_fps(fps)?,
-        None if nominal >= 45.0 => 60,
-        None => 30,
+    let nominal = if source.probe.fps > 0.0 {
+        source.probe.fps
+    } else {
+        30.0
     };
-
-    // The audio: an iPhone movie's own track (full quality, on the movie's clock), else
-    // `audio.wav`, which Scrawl records from the bundle's start, `video_offset_ms` before the
-    // video's.
-    let wav = bundle
-        .audio
-        .as_ref()
-        .map(|name| dir.join(name))
-        .filter(|p| p.is_file());
-    let (audio, audio_start, audio_length) =
-        if bundle.source.as_deref() == Some("iphone") && probe.audio_tracks > 0 {
-            (Some(video.clone()), 0, probe.duration_ms)
-        } else if let Some(wav) = wav {
-            let wav_ms = wav_duration_ms(&wav)?;
-            match crop::audio_window(bundle.video_offset_ms, probe.duration_ms, wav_ms) {
-                Some((start, length)) => (Some(wav), start, length),
-                None => (None, 0, 0),
-            }
+    let studio = options.studio.as_ref();
+    let (width, height) = match studio {
+        Some(doc) => {
+            doc.settings
+                .output
+                .size_padded(crop_px.0, crop_px.1, doc.settings.background.padding)
+        }
+        None => crop::output_size(crop_px, options.size)?,
+    };
+    let fps = match (studio, options.fps) {
+        (_, Some(fps)) => crop::validate_fps(fps)?,
+        (Some(doc), None) => crop::validate_fps(if doc.settings.output.fps >= 45 {
+            60
         } else {
-            (None, 0, 0)
-        };
-
-    let camera = options
-        .zoom
-        .then(|| camera_rows(bundle, crop, video_px, probe.duration_ms))
-        .filter(|keys| !keys.iter().all(|k| k.rect == crop));
-    let layers = ink::Layers {
-        ink: options.ink,
-        clicks: options.clicks,
+            30
+        })?,
+        (None, None) if nominal >= 45.0 => 60,
+        (None, None) => 30,
     };
-    let ink = ink::plan(bundle, video_px, layers);
+    let (start_ms, end_ms) = studio
+        .and_then(|doc| doc.trim)
+        .map_or((0, duration_ms), |[a, b]| {
+            let b = b.min(duration_ms);
+            (a.min(b.saturating_sub(100)), b)
+        });
 
-    let out = options.out.clone().unwrap_or_else(|| default_output(dir));
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Could not create {}", parent.display()))?;
-    }
-    let partial = out.with_extension("partial.mp4");
-    let plan = Plan {
-        video: &video,
-        out: &partial,
-        audio: audio.as_deref(),
-        audio_start_ms: audio_start,
-        audio_length_ms: audio_length,
-        width,
-        height,
-        fps,
-        codec: if options.hevc { "hevc" } else { "h264" },
-        duration_ms: probe.duration_ms,
+    // The picture inset on its wallpaper.
+    let frame = studio
+        .map(|doc| doc.settings.background)
+        .filter(|b| b.padding > 0.001)
+        .map(|b| {
+            let short = f64::from(width.min(height));
+            let pad = (f64::from(b.padding.clamp(0.0, 0.3)) * short).round();
+            FramePlan {
+                inset: [
+                    pad,
+                    pad,
+                    f64::from(width) - 2.0 * pad,
+                    f64::from(height) - 2.0 * pad,
+                ],
+                radius: (f64::from(b.radius.clamp(0.0, 0.1)) * short).round(),
+                shadow: b.shadow,
+                colors: b.wallpaper.colors(),
+            }
+        });
+    let picture = frame
+        .as_ref()
+        .map_or((f64::from(width), f64::from(height)), |f| {
+            (f.inset[2], f.inset[3])
+        });
+
+    let track = studio.and(source.track.as_ref());
+    let focuses = focuses(bundle);
+    let cursor = cursor_path(bundle, source.track.as_ref());
+    let scrolls = scrolls(bundle);
+    let input = camera::Input {
+        duration_ms,
         crop,
-        camera: camera.as_ref().map(|keys| {
+        aspect: video_px.0 as f32 / video_px.1.max(1) as f32,
+        out_aspect: studio.map(|_| (picture.0 / picture.1.max(1.0)) as f32),
+        focuses: &focuses,
+        cursor: &cursor,
+        scrolls: &scrolls,
+    };
+    let (keys, zooms) = match studio {
+        Some(doc) => {
+            let params = doc.settings.camera();
+            let auto = camera::auto_zooms(&input, &params);
+            let placed = doc.timeline(&auto);
+            let zooms: Vec<camera::Zoom> = placed.iter().map(|p| p.zoom).collect();
+            (Some(camera::plan_with(&input, &params, &zooms)), placed)
+        }
+        None if options.zoom => (Some(camera::plan(&input)), Vec::new()),
+        None => (None, Vec::new()),
+    };
+    let camera_moves = keys
+        .as_ref()
+        .is_some_and(|keys| keys.iter().any(|k| k.rect != crop));
+    let camera = keys
+        .filter(|_| camera_moves || studio.is_some())
+        .map(|keys| {
             keys.iter()
                 .map(|k| {
                     [
@@ -295,12 +465,93 @@ pub fn export(
                     ]
                 })
                 .collect()
-        }),
-        ink: &ink,
+        });
+
+    let cursor = studio.zip(track).and_then(|(doc, track)| {
+        let style = doc.settings.cursor;
+        let frames = crate::studio::cursor::frames(
+            track,
+            &clicks(bundle),
+            &style,
+            bundle.video_offset_ms,
+            duration_ms,
+        );
+        (!frames.is_empty() && track.frame[0] > 0.0).then(|| CursorPlan {
+            shapes: track
+                .shapes
+                .iter()
+                .map(|s| CursorShape {
+                    file: source.dir.join(&s.file),
+                    size: s.size,
+                    hotspot: s.hotspot,
+                })
+                .collect(),
+            frames,
+            pt_px: f64::from(video_px.0) / f64::from(track.frame[0]),
+            size: f64::from(style.size.clamp(0.3, 4.0)),
+        })
+    });
+
+    let layers = ink::Layers {
+        ink: options.ink,
+        clicks: options.clicks,
     };
+    let ink = ink::plan(bundle, video_px, layers);
+    let (audio, audio_start, audio_length) = match &source.audio {
+        Some((path, start, length)) => {
+            let kept = (*length).min(end_ms).saturating_sub(start_ms);
+            if kept > 0 {
+                (Some(path.clone()), start + start_ms, kept)
+            } else {
+                (None, 0, 0)
+            }
+        }
+        None => (None, 0, 0),
+    };
+    Ok(Built {
+        plan: Plan {
+            video: source.video.clone(),
+            out: out.to_path_buf(),
+            audio,
+            audio_start_ms: audio_start,
+            audio_length_ms: audio_length,
+            width,
+            height,
+            fps,
+            codec: if options.hevc { "hevc" } else { "h264" },
+            duration_ms,
+            start_ms,
+            end_ms,
+            crop,
+            camera,
+            ink,
+            cursor,
+            frame,
+        },
+        crop,
+        camera_moves,
+        zooms,
+    })
+}
+
+/// Exports `bundle` (in `dir`), reporting progress `0.0..=1.0`.
+pub fn export(
+    dir: &Path,
+    bundle: &ScrawlBundle,
+    options: &Options,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Exported> {
+    let source = Source::open(dir, bundle)?;
+    let out = options.out.clone().unwrap_or_else(|| default_output(dir));
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Could not create {}", parent.display()))?;
+    }
+    let partial = out.with_extension("partial.mp4");
+    let built = build(&source, bundle, options, &partial)?;
     let plan_path =
         std::env::temp_dir().join(format!("scrawl-export-{}.json", crate::make_bundle_id()));
-    std::fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
+    std::fs::write(&plan_path, serde_json::to_vec(&built.plan)?)?;
     let result = run_helper(&plan_path, options.background, progress);
     let _ = std::fs::remove_file(&plan_path);
     let done = match result {
@@ -315,13 +566,13 @@ pub fn export(
     progress(1.0);
     Ok(Exported {
         path: out,
-        width,
-        height,
-        fps,
+        width: built.plan.width,
+        height: built.plan.height,
+        fps: built.plan.fps,
         duration_ms: done.duration_ms,
-        crop,
-        audio: audio.is_some(),
-        camera_moves: camera.is_some(),
+        crop: built.crop,
+        audio: built.plan.audio.is_some(),
+        camera_moves: built.camera_moves,
         bytes: done.bytes,
     })
 }

@@ -460,6 +460,8 @@ enum MenuAction {
     OpenLatest,
     OpenInbox(PathBuf),
     ExportVideo,
+    /// **Open Last Capture in Studio…** (`studio` experiment).
+    OpenStudio,
     /// **Improve Last Transcript…**: fix the latest capture's words.
     ImproveTranscript,
     /// A track from **Audio of Last Capture** (its file in `tracks/`).
@@ -563,6 +565,26 @@ fn start_improve(bundle: PathBuf) {
     if spawned.is_err() {
         IMPROVING.store(false, Ordering::SeqCst);
         say(None);
+    }
+}
+
+/// Opens the latest capture in Studio; the editor runs on its own thread until its window closes.
+fn start_studio() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if OPEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("scrawl-studio".into())
+        .spawn(|| {
+            if let Err(error) = crate::studio::editor::open(std::path::Path::new("latest"), None) {
+                scrawl_log(format!("Studio failed: {error:#}"));
+            }
+            OPEN.store(false, Ordering::SeqCst);
+        });
+    if spawned.is_err() {
+        OPEN.store(false, Ordering::SeqCst);
     }
 }
 
@@ -824,6 +846,8 @@ enum CaptureSource {
         audio: Option<AudioRecorder>,
         /// Screen mode only: which windows were where, for `scrawl autocrop`.
         windows: Option<crate::windows::WindowLogger>,
+        /// The pointer's track, when recording for Studio.
+        pointer: Option<crate::studio::record::Recorder>,
     },
     /// The helper's mirror window records the phone's native video and the narration.
     Phone(PhoneSession),
@@ -3202,18 +3226,21 @@ impl ScrawlCoordinator {
             Arc::clone(&self.telemetry.excluded_window_ids),
         );
         start_metric("sck_start_ms", stage);
+        let started_at = *self
+            .telemetry
+            .started_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let window_log = (target.mode == CaptureMode::Display).then(|| {
-            let started_at = *self
-                .telemetry
-                .started_at
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             crate::windows::WindowLogger::start(
                 target.frame,
                 started_at,
                 Arc::clone(&self.telemetry.window_log_request),
             )
         });
+        let pointer = crate::studio::recording_for_studio()
+            .then(|| crate::studio::record::Recorder::start(target.frame, started_at))
+            .flatten();
         // Name what's recorded on it, so a press never leaves a doubt which window it is.
         if show && let Some(ref pill) = self.native_pill {
             let mut detail = recording_detail(&target, standing_in.as_deref());
@@ -3235,6 +3262,7 @@ impl ScrawlCoordinator {
                 session: screen_session,
                 audio: audio_recorder,
                 windows: window_log,
+                pointer,
             },
             _metal_overlay: metal_overlay,
         });
@@ -3492,12 +3520,13 @@ impl ScrawlCoordinator {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let (screen_session, audio_recorder, window_log) = match source {
+                    let (screen_session, audio_recorder, window_log, pointer) = match source {
                         CaptureSource::Screen {
                             session,
                             audio,
                             windows,
-                        } => (session, audio, windows),
+                            pointer,
+                        } => (session, audio, windows, pointer),
                         CaptureSource::Phone(session) => {
                             let finalized = session.stop().and_then(|recording| {
                                 crate::phone::finalize_live_capture(
@@ -3553,6 +3582,9 @@ impl ScrawlCoordinator {
                     });
                     activity.stop_started = Some(stop_started);
                     activity.stop_ms = Some(stop_started.elapsed().as_millis() as u64);
+                    if let Some(pointer) = pointer {
+                        pointer.finish(&bundle_dir);
+                    }
                     let duration_ms = recording.duration_ms;
                     let sound = recorded_audio
                         .as_ref()
@@ -6157,6 +6189,7 @@ pub fn run_app(
                                     }
                                 }
                                 MenuAction::ExportVideo => start_video_export(),
+                                MenuAction::OpenStudio => start_studio(),
                                 MenuAction::ImproveTranscript => {
                                     start_improve(PathBuf::from("latest"))
                                 }

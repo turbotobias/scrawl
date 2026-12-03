@@ -17,6 +17,8 @@
 //! - A zoom never starts while the cursor is travelling fast; it begins when the cursor arrives
 //!   (or at the activity itself), and the follow pauses during fast travel.
 
+use serde::{Deserialize, Serialize};
+
 use crate::autocrop::Rect;
 
 /// Zoom for a click or other small activity (ScreenDemon `CLICK_ZOOM_SCALE`).
@@ -66,20 +68,74 @@ pub struct Input<'a> {
     pub crop: Rect,
     /// Capture width over height, to measure cursor distances.
     pub aspect: f32,
+    /// The picture's width over height when it differs from the crop's (a 9:16 video of a wide
+    /// screen): the widest view of that shape inside the crop is the camera at scale 1, and it
+    /// follows the cursor along the axis it can't show whole.
+    pub out_aspect: Option<f32>,
     pub focuses: &'a [Focus],
     /// `(t, x, y)` while the cursor moves, normalized to the capture.
     pub cursor: &'a [(u64, f32, f32)],
+    /// When the user scrolled, for `Params::zoom_out_on_scroll`.
+    pub scrolls: &'a [u64],
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Segment {
-    start: u64,
-    /// When the camera starts easing out if nothing else happens.
-    release: u64,
-    /// 1.0 for activity too spread out to zoom into: the camera goes wide for it.
-    scale: f32,
-    /// In crop space (0..1).
-    center: [f32; 2],
+/// How the camera keeps the cursor in view while zoomed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Follow {
+    /// Moves only once the cursor leaves a central safe zone (`Params::safe`).
+    #[default]
+    DeadZone,
+    /// Keeps the cursor in the middle, smoothed by the camera's spring.
+    Center,
+    /// Holds still on what the zoom was for.
+    Still,
+}
+
+/// The camera's behaviour; `Default` is what `scrawl export --zoom` has always done.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Params {
+    /// Zoom for a click or other small activity.
+    pub zoom: f32,
+    pub hold_ms: u64,
+    pub lead_ms: u64,
+    /// Spring visual duration in seconds: how long a camera move takes.
+    pub duration_s: f64,
+    pub follow: Follow,
+    /// Follow dead zone, as a fraction of the view at scale 1.
+    pub safe: f32,
+    /// A scroll ends a zoom, so the camera shows the page moving whole.
+    pub zoom_out_on_scroll: bool,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            zoom: ZOOM_SCALE,
+            hold_ms: HOLD_MS,
+            lead_ms: LEAD_MS,
+            duration_s: VISUAL_DURATION_S,
+            follow: Follow::DeadZone,
+            safe: FOLLOW_SAFE,
+            zoom_out_on_scroll: false,
+        }
+    }
+}
+
+/// One zoom on the timeline: the camera eases in from `start`, holds, and starts easing out at
+/// `end` unless the next zoom has begun.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Zoom {
+    pub start: u64,
+    pub end: u64,
+    /// 1.0 keeps the view wide (activity too spread out to zoom into).
+    pub scale: f32,
+    /// What the zoom is centred on, normalized to the capture.
+    pub center: [f32; 2],
+    /// The time of the activity an automatic zoom came from; names it across edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<u64>,
 }
 
 /// Crop-space rectangle of one focus: `[x0, y0, x1, y1]`.
@@ -134,7 +190,9 @@ fn fast_travel(input: &Input) -> Vec<(u64, u64)> {
     ranges
 }
 
-fn segments(input: &Input, travel: &[(u64, u64)]) -> Vec<Segment> {
+/// The zooms the activity calls for, with `params`.
+pub fn auto_zooms(input: &Input, params: &Params) -> Vec<Zoom> {
+    let travel = fast_travel(input);
     let mut focuses: Vec<(u64, u64, Rect)> = input
         .focuses
         .iter()
@@ -142,8 +200,15 @@ fn segments(input: &Input, travel: &[(u64, u64)]) -> Vec<Segment> {
         .map(|f| (f.t0, f.t1.max(f.t0), to_crop(input.crop, f.rect)))
         .collect();
     focuses.sort_by_key(|f| f.0);
+    let scrolled = |from: u64, to: u64| {
+        params
+            .zoom_out_on_scroll
+            .then(|| input.scrolls.iter().copied().find(|&s| from <= s && s < to))
+            .flatten()
+    };
 
-    let max_span = FIT_FRACTION / MIN_ZOOM_SCALE;
+    let max_span = FIT_FRACTION / MIN_ZOOM_SCALE.min(params.zoom).max(1.0);
+    let (cw, ch) = (input.crop[2] - input.crop[0], input.crop[3] - input.crop[1]);
     let mut out = Vec::new();
     let mut i = 0;
     while i < focuses.len() {
@@ -152,21 +217,27 @@ fn segments(input: &Input, travel: &[(u64, u64)]) -> Vec<Segment> {
         while i < focuses.len() {
             let (next_t0, next_t1, next_rect) = focuses[i];
             let merged = union(rect, next_rect);
-            if next_t0.saturating_sub(end) > HOLD_MS || span(merged) > max_span {
+            if next_t0.saturating_sub(end) > params.hold_ms
+                || span(merged) > max_span
+                || scrolled(end, next_t0).is_some()
+            {
                 break;
             }
             rect = merged;
             end = end.max(next_t1);
             i += 1;
         }
-        let zoomable = span(rect) <= max_span;
+        let zoomable = span(rect) <= max_span && params.zoom > 1.0;
         let scale = if zoomable {
-            ZOOM_SCALE.min(FIT_FRACTION / span(rect).max(1e-3))
+            params
+                .zoom
+                .min(FIT_FRACTION / span(rect).max(1e-3))
+                .max(1.0)
         } else {
             1.0
         };
         let mut start = if zoomable {
-            t0.saturating_sub(LEAD_MS)
+            t0.saturating_sub(params.lead_ms)
         } else {
             t0
         };
@@ -174,11 +245,17 @@ fn segments(input: &Input, travel: &[(u64, u64)]) -> Vec<Segment> {
         if let Some(&(_, arrives)) = travel.iter().find(|&&(a, b)| a <= start && start < b) {
             start = arrives.min(t0);
         }
-        out.push(Segment {
+        let release = end + params.hold_ms;
+        let center = [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0];
+        out.push(Zoom {
             start,
-            release: end + HOLD_MS,
+            end: scrolled(end, release).unwrap_or(release).max(start + 1),
             scale,
-            center: [(rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0],
+            center: [
+                input.crop[0] + center[0] * cw,
+                input.crop[1] + center[1] * ch,
+            ],
+            anchor: Some(t0),
         });
     }
     out
@@ -231,73 +308,124 @@ fn in_ranges(ranges: &[(u64, u64)], t: u64) -> bool {
 /// The camera path for a recording: a rectangle every `STEP_MS`, with runs of identical
 /// rectangles reduced to their ends (interpolating the result reproduces the path).
 pub fn plan(input: &Input) -> Vec<CameraKey> {
-    thin(dense(input))
+    let params = Params::default();
+    plan_with(input, &params, &auto_zooms(input, &params))
 }
 
-fn dense(input: &Input) -> Vec<CameraKey> {
+/// The camera path through `zooms` (sorted by start), moving as `params` says.
+pub fn plan_with(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
+    thin(dense(input, params, zooms))
+}
+
+/// The view at scale 1 as fractions of the crop: the whole crop, or for another picture shape
+/// the widest view of that shape inside it.
+pub fn base_view(input: &Input) -> [f32; 2] {
+    let (cw, ch) = (input.crop[2] - input.crop[0], input.crop[3] - input.crop[1]);
+    let crop_aspect = (cw * input.aspect / ch.max(1e-6)).max(1e-6);
+    match input.out_aspect {
+        Some(r) if r > 0.0 && (r - crop_aspect).abs() > 1e-3 => {
+            if r < crop_aspect {
+                [r / crop_aspect, 1.0]
+            } else {
+                [1.0, crop_aspect / r]
+            }
+        }
+        _ => [1.0, 1.0],
+    }
+}
+
+fn dense(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
     let travel = fast_travel(input);
-    let segments = segments(input, &travel);
-    let omega = 2.0 * std::f64::consts::PI / (1.2 * VISUAL_DURATION_S);
+    let omega = 2.0 * std::f64::consts::PI / (1.2 * params.duration_s.max(0.05));
     let dt = STEP_MS / 1_000.0;
     let steps = (input.duration_ms as f64 / STEP_MS).ceil() as usize + 1;
+    let base = base_view(input);
+    let (bw, bh) = (base[0] as f64, base[1] as f64);
 
-    // View state in crop space: x_view = scale · x + offset, 0..1 on screen.
+    // View state in crop space, per axis: x_view = (scale / base) · x + offset, 0..1 on screen.
     let (mut s, mut vs) = (1.0_f64, 0.0_f64);
     let (mut ox, mut vox) = (0.0_f64, 0.0_f64);
     let (mut oy, mut voy) = (0.0_f64, 0.0_f64);
     let mut active: Option<usize> = None;
     let mut focus = [0.5_f32, 0.5];
+    let mut started = false;
     let mut rects: Vec<CameraKey> = Vec::with_capacity(steps);
 
     for k in 0..steps {
         let t_ms = k as f64 * STEP_MS;
         let t = t_ms as u64;
-        let current = segments
+        let current = zooms
             .iter()
-            .rposition(|seg| seg.start <= t)
-            .filter(|&i| t < segments[i].release);
+            .rposition(|z| z.start <= t)
+            .filter(|&i| t < zooms[i].end);
         if current != active {
             active = current;
             if let Some(i) = current {
-                focus = segments[i].center;
+                let c = to_crop(
+                    input.crop,
+                    [
+                        zooms[i].center[0],
+                        zooms[i].center[1],
+                        zooms[i].center[0],
+                        zooms[i].center[1],
+                    ],
+                );
+                focus = [c[0], c[1]];
             }
         }
-        let (target_scale, target_focus) = match current.map(|i| &segments[i]) {
-            Some(seg) if seg.scale > 1.0 => {
-                if !in_ranges(&travel, t)
-                    && let Some(p) = cursor_at(input, t)
-                {
-                    let margin = FOLLOW_SAFE / seg.scale;
-                    focus = [
-                        follow_axis(focus[0], p[0], margin),
-                        follow_axis(focus[1], p[1], margin),
-                    ];
+        let zoom = current.map(|i| &zooms[i]).filter(|z| z.scale > 1.0);
+        if !in_ranges(&travel, t)
+            && let Some(p) = cursor_at(input, t)
+        {
+            for axis in 0..2 {
+                let b = base[axis];
+                let margin = match (zoom, params.follow) {
+                    (Some(_), Follow::Still) => None,
+                    (Some(_), Follow::Center) => Some(0.0),
+                    (Some(z), Follow::DeadZone) => Some(params.safe * b / z.scale),
+                    (None, _) if b < 0.999 => Some(params.safe * b),
+                    (None, _) => None,
+                };
+                if let Some(margin) = margin {
+                    focus[axis] = follow_axis(focus[axis], p[axis], margin);
                 }
-                (seg.scale as f64, focus)
             }
-            _ => (1.0, [0.5, 0.5]),
+        }
+        let target_scale = zoom.map_or(1.0, |z| z.scale as f64);
+        let offset = |f: f32, b: f64| {
+            let k = target_scale / b;
+            (0.5 - k * f as f64).clamp(1.0 - k, 0.0)
         };
-        let offset = |f: f32| (0.5 - target_scale * f as f64).clamp(1.0 - target_scale, 0.0);
+        let (tx, ty) = (offset(focus[0], bw), offset(focus[1], bh));
+        if !started {
+            // Start where the first target is, so a 9:16 view doesn't glide in from the side.
+            (ox, oy, started) = (tx, ty, true);
+        }
         spring(&mut s, &mut vs, target_scale, omega, dt);
-        spring(&mut ox, &mut vox, offset(target_focus[0]), omega, dt);
-        spring(&mut oy, &mut voy, offset(target_focus[1]), omega, dt);
+        spring(&mut ox, &mut vox, tx, omega, dt);
+        spring(&mut oy, &mut voy, ty, omega, dt);
         if s < 1.0 {
             (s, vs) = (1.0, 0.0);
         }
-        let (lo_x, lo_y) = (1.0 - s, 1.0 - s);
-        ox = ox.clamp(lo_x, 0.0);
-        oy = oy.clamp(lo_y, 0.0);
-        if target_scale == 1.0 && (s - 1.0).abs() < 0.002 && ox.abs() < 0.002 && oy.abs() < 0.002 {
-            (s, vs, ox, vox, oy, voy) = (1.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let (kx, ky) = (s / bw, s / bh);
+        ox = ox.clamp(1.0 - kx, 0.0);
+        oy = oy.clamp(1.0 - ky, 0.0);
+        if target_scale == 1.0
+            && (s - 1.0).abs() < 0.002
+            && (ox - tx).abs() < 0.002
+            && (oy - ty).abs() < 0.002
+        {
+            (s, vs, ox, vox, oy, voy) = (1.0, 0.0, tx, 0.0, ty, 0.0);
         }
+        let (kx, ky) = (s / bw, s / bh);
         let (cx, cy, cw, ch) = (
             input.crop[0] as f64,
             input.crop[1] as f64,
             (input.crop[2] - input.crop[0]) as f64,
             (input.crop[3] - input.crop[1]) as f64,
         );
-        let (vx0, vy0) = (-ox / s, -oy / s);
-        let (vx1, vy1) = (vx0 + 1.0 / s, vy0 + 1.0 / s);
+        let (vx0, vy0) = (-ox / kx, -oy / ky);
+        let (vx1, vy1) = (vx0 + 1.0 / kx, vy0 + 1.0 / ky);
         rects.push(CameraKey {
             t_ms,
             rect: [
@@ -366,8 +494,10 @@ mod tests {
             duration_ms,
             crop,
             aspect: 16.0 / 9.0,
+            out_aspect: None,
             focuses,
             cursor,
+            scrolls: &[],
         }
     }
 
@@ -592,10 +722,88 @@ mod tests {
     }
 
     #[test]
+    fn a_vertical_picture_of_a_wide_screen_follows_the_pointer() {
+        // The pointer sits on the right; a 9:16 view of a 16:9 crop slides over to it.
+        let cursor: Vec<(u64, f32, f32)> = (0..60).map(|i| (i * 100, 0.85, 0.5)).collect();
+        let mut i = input(6_000, FULL, &[], &cursor);
+        i.out_aspect = Some(9.0 / 16.0);
+        let keys = plan(&i);
+        let r = rect_at(&keys, 5_000.0);
+        let width = r[2] - r[0];
+        assert!((width - (9.0 / 16.0) / (16.0 / 9.0)).abs() < 1e-3, "{r:?}");
+        assert!((r[3] - r[1] - 1.0).abs() < 1e-4, "full height: {r:?}");
+        assert!(r[0] <= 0.85 && 0.85 <= r[2], "pointer in view: {r:?}");
+        assert!(r[2] <= 1.0 + 1e-5);
+    }
+
+    #[test]
+    fn a_scroll_ends_the_zoom_when_asked() {
+        let focuses = [click(2_000, 0.5, 0.5)];
+        let mut i = input(12_000, FULL, &focuses, &[]);
+        let scrolls = [3_000];
+        i.scrolls = &scrolls;
+        let params = Params {
+            zoom_out_on_scroll: true,
+            ..Params::default()
+        };
+        let zooms = auto_zooms(&i, &params);
+        assert_eq!(zooms.len(), 1);
+        assert_eq!(zooms[0].end, 3_000, "eases out at the scroll");
+        let keys = plan_with(&i, &params, &zooms);
+        assert!(scale_at(&keys, 4_400.0) < 1.05);
+        // Without the setting the zoom holds as before.
+        let held = plan(&i);
+        assert!(scale_at(&held, 4_400.0) > ZOOM_SCALE - 0.05);
+    }
+
+    #[test]
+    fn follow_modes() {
+        let focuses = [click(2_000, 0.5, 0.5)];
+        let drift: Vec<(u64, f32, f32)> = (0..=24)
+            .map(|i| (2_500 + i * 66, 0.5 + 0.0165 * i as f32, 0.5))
+            .collect();
+        let i = input(8_000, FULL, &focuses, &drift);
+        let centre = |follow| {
+            let params = Params {
+                follow,
+                ..Params::default()
+            };
+            centre_at(&plan_with(&i, &params, &auto_zooms(&i, &params)), 5_000.0)[0]
+        };
+        let (still, dead, center) = (
+            centre(Follow::Still),
+            centre(Follow::DeadZone),
+            centre(Follow::Center),
+        );
+        assert!((still - 0.5).abs() < 0.01, "still holds: {still}");
+        assert!(dead > 0.55 && center > dead, "{dead} < {center}");
+    }
+
+    #[test]
+    fn hand_placed_zooms_drive_the_camera() {
+        let i = input(10_000, FULL, &[], &[]);
+        let zooms = [Zoom {
+            start: 3_000,
+            end: 6_000,
+            scale: 2.5,
+            center: [0.25, 0.75],
+            anchor: None,
+        }];
+        let keys = plan_with(&i, &Params::default(), &zooms);
+        assert!((scale_at(&keys, 5_500.0) - 2.5).abs() < 0.02);
+        let c = centre_at(&keys, 5_500.0);
+        assert!(
+            (c[0] - 0.25).abs() < 0.03 && (c[1] - 0.75).abs() < 0.03,
+            "{c:?}"
+        );
+        assert!(scale_at(&keys, 9_500.0) < 1.02);
+    }
+
+    #[test]
     fn thinning_keeps_the_path() {
         let focuses = [click(2_000, 0.6, 0.4), click(7_000, 0.3, 0.6)];
         let i = input(12_000, FULL, &focuses, &[]);
-        let all = dense(&i);
+        let all = dense(&i, &Params::default(), &auto_zooms(&i, &Params::default()));
         let keys = plan(&i);
         assert!(
             keys.len() < all.len(),

@@ -898,6 +898,17 @@
       "config": [{ "key": "videoExport", "value": "true", "does": "Show Export Last Capture as Video… (Settings › Recording › Experimental)" }],
       "docs": ["README.md#export-as-video"]
     },
+    {
+      "id": "studio",
+      "group": "export",
+      "name": "Studio",
+      "says": "Records the screen without the pointer and draws a smooth one back in; an editor sets the camera's zoom, smoothness and follow, moves or adds zooms, trims, frames it on a wallpaper and exports 16:9, 9:16 or square at 60 fps.",
+      "status": "experiment:studio",
+      "platforms": ["mac"],
+      "added": "2026-12-04",
+      "note": "The experiment hides the pointer in new recordings, keeps its track and shows Open Last Capture in Studio…; scrawl studio [BUNDLE] and scrawl export --studio work on any bundle; without a pointer track the camera follows the recorded cursor and the video keeps its own pointer. Edits are saved in studio.json.",
+      "docs": ["README.md#studio", "docs/export-and-retention.md"]
+    },
 
     {
       "id": "mac-download",

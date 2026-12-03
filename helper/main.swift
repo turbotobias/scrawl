@@ -150,6 +150,8 @@ case "parakeet":
   exit(0)
 case "transcript-editor":
   TranscriptEditor.run(arguments: arguments)
+case "studio":
+  Studio.run(arguments: arguments)
 case "speech-model":
   let install = arguments.contains("--install")
   runAsync { await SpeechModel.run(install: install, preferred: option("--locale", in: arguments)) }

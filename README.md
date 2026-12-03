@@ -794,6 +794,25 @@ scrawl export latest --crop 0.1,0.2,0.6,0.5       # x,y,w,h as fractions, or pix
   `~/.config/scrawl/config.json`, default off), the menu shows **Export Last Capture as Video…**. It saves to `~/Movies/Scrawl/<name>.mp4`, shows progress
   beside the menu bar icon, and reveals the file in Finder. The command works without the flag.
 
+## Studio
+
+An experiment (`"experiments": {"studio": true}`) for polished demo videos. Captures record the screen
+without the pointer and keep its path and shapes on the side, so the video can draw a smooth pointer
+and a camera that follows it, zooms in on clicks and eases out on scrolls. The keyframes the agent gets
+still show the pointer.
+
+```sh
+scrawl studio latest                       # the editor (also the menu's Open Last Capture in Studio…)
+scrawl export latest --studio --out demo.mp4
+```
+
+The editor previews the finished video and lets you change it afterwards, a little or a lot: zoom,
+smoothness and follow (dead zone, always centered, or still), each zoom on the timeline (drag to move,
+drag an edge to resize, double-click to add, ⌫ to remove), the pointer's size, smoothing and click
+effect, the wallpaper, padding, corners and shadow, the trim, and the output (source shape, 16:9, 9:16
+or square, 1080p to 4K, 60 or 30 fps). ⌘Z undoes. Edits are saved in the bundle's `studio.json`;
+changing a setting regenerates the automatic zooms but keeps the ones you placed.
+
 ## Keeping captures small
 
 Captures would otherwise pile up (mostly video). The app cleans up shortly after launch and then

@@ -1448,7 +1448,8 @@ fn sck_config(target: &TargetInfo, long_edge: f64) -> SCStreamConfiguration {
     let mut config = SCStreamConfiguration::new()
         .with_width(width)
         .with_height(height)
-        .with_shows_cursor(true);
+        // Studio draws the pointer itself from its own track (`studio::record`).
+        .with_shows_cursor(!crate::studio::recording_for_studio());
     if target.mode == CaptureMode::Region {
         // `sourceRect` is in the display's own points, not global ones.
         let b = core_graphics::display::CGDisplay::new(target.display_id).bounds();

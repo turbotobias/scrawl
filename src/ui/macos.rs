@@ -425,6 +425,11 @@ objc2::define_class!(
             let _ = self.ivars().sender.try_send(MenuAction::ExportVideo);
         }
 
+        #[unsafe(method(openStudio:))]
+        fn open_studio(&self, _sender: &AnyObject) {
+            let _ = self.ivars().sender.try_send(MenuAction::OpenStudio);
+        }
+
         #[unsafe(method(improveTranscript:))]
         fn improve_transcript(&self, _sender: &AnyObject) {
             let _ = self.ivars().sender.try_send(MenuAction::ImproveTranscript);
@@ -481,6 +486,9 @@ objc2::define_class!(
             if let Some(item) = menu.itemWithTag(EXPORT_VIDEO_MENU_TAG) {
                 item.setHidden(!crate::handoff::video_export());
             }
+            if let Some(item) = menu.itemWithTag(STUDIO_MENU_TAG) {
+                item.setHidden(!crate::studio::recording_for_studio());
+            }
             rebuild_audio_menu(menu, self);
         }
     }
@@ -490,6 +498,8 @@ objc2::define_class!(
 const INBOX_MENU_TAG: isize = 0x5c4a;
 /// Tag on **Export Last Capture as Video…**, shown only with `"videoExport": true`.
 const EXPORT_VIDEO_MENU_TAG: isize = 0x5c4e;
+/// Tag on **Open Last Capture in Studio…**, shown only with the `studio` experiment.
+const STUDIO_MENU_TAG: isize = 0x5c51;
 /// Tag on **Audio of Last Capture**, shown when it kept more than one microphone's track.
 const AUDIO_MENU_TAG: isize = 0x5c50;
 /// Tag on **Record Screen**, whose title carries the record shortcut.
@@ -724,6 +734,11 @@ pub(super) fn install_status_bar() -> Option<flume::Receiver<MenuAction>> {
     if let Some(item) = menu.itemAtIndex(menu.numberOfItems() - 1) {
         item.setTag(EXPORT_VIDEO_MENU_TAG);
         item.setHidden(!crate::handoff::video_export());
+    }
+    add("Open Last Capture in Studio…", sel!(openStudio:));
+    if let Some(item) = menu.itemAtIndex(menu.numberOfItems() - 1) {
+        item.setTag(STUDIO_MENU_TAG);
+        item.setHidden(!crate::studio::recording_for_studio());
     }
     let audio = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(

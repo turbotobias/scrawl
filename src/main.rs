@@ -53,6 +53,7 @@ mod sketch;
 #[cfg(target_os = "macos")]
 mod sparkle;
 mod speech_model;
+mod studio;
 mod tracks;
 mod transcribe;
 mod ui;
@@ -491,6 +492,20 @@ enum Command {
         #[command(subcommand)]
         command: MicCommand,
     },
+    /// Open a capture in Studio: a polished video whose camera follows the pointer and zooms
+    /// toward clicks, with a timeline to change every zoom and settings for the camera, the
+    /// pointer, the frame and the size; Export writes it to ~/Movies/Scrawl.
+    Studio {
+        /// Path to a `.scrawl` bundle, or `latest`.
+        #[arg(default_value = "latest")]
+        bundle: PathBuf,
+        /// Draw the window to this PNG and exit, for checking the layout.
+        #[arg(long, hide = true)]
+        render: Option<PathBuf>,
+        /// With `--render`, the moment shown (video ms).
+        #[arg(long, hide = true)]
+        at: Option<u64>,
+    },
     /// Fix a capture's words (select what was misheard, type what you said); names you fix are
     /// learned for next time. `--text` applies a whole new transcript without the window.
     Improve {
@@ -607,6 +622,10 @@ enum Command {
         /// Output frame rate (default 60 for a 60 fps recording, else 30).
         #[arg(long)]
         fps: Option<u32>,
+        /// Render the bundle's Studio edit (`studio.json`, or Studio's defaults): its size,
+        /// camera, pointer, frame and trim.
+        #[arg(long)]
+        studio: bool,
     },
     /// Clean up old captures now, as the app does daily: video and audio past the Keep
     /// Recordings setting go to the Trash, then whole bundles; native iPhone video is shrunk.
@@ -1315,16 +1334,20 @@ pub fn build_bundle_from_parts(
         keyframe_budget(duration_ms),
     );
     let select_only_at = std::time::Instant::now();
-    let matches_prepared = extras.prepared.as_ref().is_some_and(|prep| {
-        prep.keyframes.len() == selected.len()
-            && prep.keyframes.iter().zip(&selected).all(|(a, (b, _))| {
-                a.index == b.index
-                    && a.t == b.t
-                    && a.mark_id == b.mark_id
-                    && a.cursor == b.cursor
-                    && a.file == b.file
-            })
-    });
+    // A Studio recording left the pointer out of the video; keyframes get it drawn back in, so
+    // they are never the prepared ones.
+    let pointer = studio::cursor::Track::load(bundle_dir);
+    let matches_prepared = pointer.is_none()
+        && extras.prepared.as_ref().is_some_and(|prep| {
+            prep.keyframes.len() == selected.len()
+                && prep.keyframes.iter().zip(&selected).all(|(a, (b, _))| {
+                    a.index == b.index
+                        && a.t == b.t
+                        && a.mark_id == b.mark_id
+                        && a.cursor == b.cursor
+                        && a.file == b.file
+                })
+        });
     enum BundleOutput {
         Prepared(PreparedVisuals),
         Rendered {
@@ -1381,6 +1404,17 @@ pub fn build_bundle_from_parts(
             }
             _ => selected,
         };
+        let mut selected = selected;
+        if let Some(track) = &pointer {
+            let pictures: Vec<_> = track
+                .shapes
+                .iter()
+                .map(|s| studio::cursor::load_picture(&bundle_dir.join(&s.file)))
+                .collect();
+            for (_, frame) in &mut selected {
+                studio::cursor::draw_into(frame, track, &pictures);
+            }
+        }
         let selected_at = std::time::Instant::now();
 
         let crop_settings = match extras.autocrop {
@@ -1938,16 +1972,19 @@ fn main() -> Result<()> {
                 Some(video_path),
                 std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             );
+            let started_at = std::time::Instant::now();
             let window_log = (target.mode == CaptureMode::Display).then(|| {
-                windows::WindowLogger::start(
-                    target.frame,
-                    std::time::Instant::now(),
-                    std::sync::Arc::default(),
-                )
+                windows::WindowLogger::start(target.frame, started_at, std::sync::Arc::default())
             });
+            let pointer = studio::recording_for_studio()
+                .then(|| studio::record::Recorder::start(target.frame, started_at))
+                .flatten();
             std::thread::sleep(Duration::from_secs(duration.max(1)));
             drop(playback);
             let recording = session.stop();
+            if let Some(pointer) = pointer {
+                pointer.finish(&bundle_dir);
+            }
             let activity = window_log
                 .map(windows::WindowLogger::stop)
                 .unwrap_or_default();
@@ -2276,6 +2313,9 @@ fn main() -> Result<()> {
             TuneCommand::Reset => ui::TuneAction::Reset,
             TuneCommand::Rust => ui::TuneAction::Rust,
         }),
+        Command::Studio { bundle, render, at } => {
+            studio::editor::open(&bundle, render.map(|path| (path, at)))
+        }
         Command::Improve { bundle, text } => {
             let outcome = match text {
                 Some(text) => Some(improve::apply(&bundle, &text)?),
@@ -2453,6 +2493,7 @@ fn main() -> Result<()> {
             no_clicks,
             hevc,
             fps,
+            studio,
         } => {
             let (dir, loaded) = handoff::load_bundle(&bundle)?;
             let options = export::Options {
@@ -2465,6 +2506,7 @@ fn main() -> Result<()> {
                 hevc,
                 fps,
                 background: false,
+                studio: studio.then(|| studio::Doc::load(&dir)),
             };
             let mut last = -1;
             let exported = export::export(&dir, &loaded, &options, &mut |fraction| {
