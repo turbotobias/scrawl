@@ -51,7 +51,19 @@ impl Session {
             studio: Some(self.doc.clone()),
             ..Default::default()
         };
-        let built = export::build(&self.source, &self.bundle, &options, Path::new(""))?;
+        // A bug in planning must cost one change, never the window (and with it, unsaved work):
+        // a panic here comes back as an error and the loop puts the last good settings back.
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            export::build(&self.source, &self.bundle, &options, Path::new(""))
+        }))
+        .map_err(|panic| {
+            let why = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown");
+            anyhow::anyhow!("Studio couldn't plan the camera for that ({why})")
+        })??;
         self.timeline = built.zooms;
         Ok(json!({
             "doc": self.doc,
@@ -357,13 +369,26 @@ fn run(
             );
             continue;
         }
-        if session.apply(&op)
-            && let Err(error) = session.doc.save(&session.dir)
-        {
-            crate::capture::scrawl_log(format!("Studio: could not save: {error:#}"));
-        }
+        let before = session.doc.clone();
+        let changed = session.apply(&op);
         match session.state() {
-            Ok(state) => send(&pipe, &json!({ "state": state })),
+            Ok(state) => {
+                if changed && let Err(error) = session.doc.save(&session.dir) {
+                    crate::capture::scrawl_log(format!("Studio: could not save: {error:#}"));
+                }
+                send(&pipe, &json!({ "state": state }));
+            }
+            Err(error) if changed => {
+                // Keep the window on the last settings that worked, and never save the ones that
+                // didn't (or the capture wouldn't open in Studio again).
+                crate::capture::scrawl_log(format!("Studio: {op:?} undone: {error:#}"));
+                session.doc = before;
+                let error = format!("{error:#}");
+                match session.state() {
+                    Ok(state) => send(&pipe, &json!({ "state": state, "error": error })),
+                    Err(_) => send(&pipe, &json!({ "error": error })),
+                }
+            }
             Err(error) => send(&pipe, &json!({ "error": format!("{error:#}") })),
         }
     }

@@ -434,7 +434,8 @@ fn dense(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
         }
         let target_scale = zoom.map_or(1.0, |z| z.scale as f64);
         let offset = |f: f32, b: f64| {
-            let k = target_scale / b;
+            // A zoom under 1× (a hand-edited studio.json) is the whole view, not a panic.
+            let k = (target_scale / b).max(1.0);
             (0.5 - k * f as f64).clamp(1.0 - k, 0.0)
         };
         let (tx, ty) = (offset(focus[0], bw), offset(focus[1], bh));
@@ -672,14 +673,19 @@ struct Shot {
     framed: Rect,
 }
 
+/// `c` moved so a view of half size `h` around it stays inside the crop; a view as large as the
+/// crop is centred (`f32::clamp` panics when `h` is over half).
+fn inside(c: f32, h: f32) -> f32 {
+    if h < 0.5 { c.clamp(h, 1.0 - h) } else { 0.5 }
+}
+
 /// How to frame `target` (crop space) at `t` with a view of half size `h`. With the recording's
 /// layout: on the largest block around it that fits with `ROOM` to spare, or the next one out if
 /// widening to `WIDEN` takes it in; then each axis nudged (up to `NUDGE`) so the view's edges fall
 /// in gutters rather than through blocks, with room between them and what's kept, and onto the
 /// recording's own edge when that's close.
 fn compose(input: &Input, t: u64, target: Rect, h: [f32; 2]) -> Shot {
-    let clamp =
-        |c: [f32; 2], h: [f32; 2]| [c[0].clamp(h[0], 1.0 - h[0]), c[1].clamp(h[1], 1.0 - h[1])];
+    let clamp = |c: [f32; 2], h: [f32; 2]| [inside(c[0], h[0]), inside(c[1], h[1])];
     let plain = Shot {
         focus: clamp(centre(target), h),
         factor: 1.0,
@@ -717,9 +723,15 @@ fn compose(input: &Input, t: u64, target: Rect, h: [f32; 2]) -> Shot {
             .or(around.get(i)),
         None => around.first().filter(|b| needs(b) >= WIDEN),
     };
+    // Never wider than the widest view of the picture's shape: a 1:1 or 9:16 picture of a wide
+    // recording is already as tall as the crop at scale 1, so a tall block can't widen it more.
+    let base = base_view(input);
+    let widest = (h[0] / (0.5 * base[0]))
+        .max(h[1] / (0.5 * base[1]))
+        .min(1.0);
     let mut shot = plain;
     if let Some(&&b) = pick {
-        let factor = needs(&b);
+        let factor = needs(&b).max(widest);
         let wider = [h[0] / factor, h[1] / factor];
         let focus = clamp(centre(b), wider);
         if within(focus, target, wider, VISIBLE) {
@@ -777,10 +789,12 @@ fn compose(input: &Input, t: u64, target: Rect, h: [f32; 2]) -> Shot {
         const STEPS: i32 = 24;
         let best = (-STEPS..=STEPS)
             .map(|k| {
-                (aim[axis] + NUDGE * view[axis] * k as f32 / STEPS as f32)
-                    .clamp(hv[axis], 1.0 - hv[axis])
+                inside(
+                    aim[axis] + NUDGE * view[axis] * k as f32 / STEPS as f32,
+                    hv[axis],
+                )
             })
-            .chain([hv[axis], 1.0 - hv[axis]])
+            .chain([inside(0.0, hv[axis]), inside(1.0, hv[axis])])
             .filter(|&at| (at - aim[axis]).abs() <= EDGE_REACH * view[axis] + 1e-6)
             .filter(|&at| {
                 let mut v = aim;
@@ -881,8 +895,7 @@ fn ahead(input: &Input, params: &Params, zooms: &[Zoom]) -> Vec<CameraKey> {
         [0.5 * base[0] / s, 0.5 * base[1] / s]
     };
     let wide = |h: [f32; 2]| h[0] >= 0.4999 && h[1] >= 0.4999;
-    let frame =
-        |c: [f32; 2], h: [f32; 2]| [c[0].clamp(h[0], 1.0 - h[0]), c[1].clamp(h[1], 1.0 - h[1])];
+    let frame = |c: [f32; 2], h: [f32; 2]| [inside(c[0], h[0]), inside(c[1], h[1])];
     let full_base = base[0] >= 0.999 && base[1] >= 0.999;
 
     let dests = destinations(input);
@@ -1608,6 +1621,33 @@ mod tests {
         assert!(plain[0] > 0.1 && r[0] < 1e-3, "{plain:?} → {r:?}");
         let (r, plain) = framed([0.5, 0.5], &[]);
         assert!((r[0] - plain[0]).abs() < 1e-3, "{plain:?} → {r:?}");
+    }
+
+    #[test]
+    fn a_tall_block_in_a_square_or_vertical_picture_keeps_the_view_inside() {
+        // A block the crop's full height: widening to take it in would make a 1:1 view of a
+        // 16:9 recording taller than the recording (it panicked in Studio on 1:1).
+        let column = [0.3, 0.0, 0.7, 1.0];
+        let row = [0.0, 0.3, 1.0, 0.7];
+        for out in [None, Some(1.0), Some(9.0 / 16.0), Some(16.0 / 9.0)] {
+            for scale in [1.02, 1.1, 1.5, 2.5] {
+                for blocks in [[column, row], [row, column]] {
+                    let at = [0.5, 0.5];
+                    let cursor = [(0, at[0], at[1])];
+                    let layout = page(&blocks);
+                    let mut i = input(3_000, FULL, &[], &cursor);
+                    i.out_aspect = out;
+                    i.layout = Some(&layout);
+                    for key in plan_with(&i, &ahead(), &held(scale, at)) {
+                        let r = key.rect;
+                        assert!(
+                            r[0] >= -1e-3 && r[1] >= -1e-3 && r[2] <= 1.001 && r[3] <= 1.001,
+                            "{out:?} at {scale}: {r:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

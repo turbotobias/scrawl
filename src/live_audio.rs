@@ -35,11 +35,12 @@ pub fn wanted() -> bool {
     cfg!(target_os = "macos") && crate::handoff::live_audio()
 }
 
-/// Whether the words can show too: Apple Speech streams (`transcribe-stream`); Hex and a command
-/// transcribe only after the recording.
+/// Whether the words can show too. They always come from Apple Speech (`transcribe-stream`),
+/// whichever engine makes the transcript: Parakeet, Hex and a command only transcribe after the
+/// recording, so tying the words to the engine left them off for everyone not on Apple Speech.
+/// Without an installed Apple model the helper fails at once and the row never shows.
 pub fn captions_possible() -> bool {
     cfg!(target_os = "macos")
-        && crate::transcribe::Engine::preferred() == crate::transcribe::Engine::Apple
 }
 
 /// What a recording shares with the capsule.

@@ -214,7 +214,8 @@ final class StudioModel: ObservableObject {
       }
     }
     if let error = object["error"] as? String {
-      inFlight = max(0, inFlight - 1)
+      // With a state (the change undone) that state already answered the change in flight.
+      if object["state"] == nil { inFlight = max(0, inFlight - 1) }
       self.error = error
     }
   }
