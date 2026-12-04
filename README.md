@@ -15,17 +15,28 @@ Scrawl is his; this fork adds a few things on top.
 
 ## What this fork adds
 
+Each clip: the original Scrawl on the left, this fork on the right, from the same made-up capture.
+
+**Studio.** A capture becomes a polished video. The camera moves ahead of the pointer and frames
+what's on screen; padding, a wallpaper and a bigger pointer; an editor for the zooms, the shape
+(16:9, 9:16, 1:1) and the size.
+
+<a href="docs/fork/studio.mp4"><img src="docs/fork/studio.webp" width="100%" alt="The same checkout capture exported: the original crops and zooms the raw screen; this fork frames the bag card on a wallpaper with padding and a large pointer"></a>
+
+**Hear yourself.** The capsule shows your voice and words as you talk, whichever engine
+transcribes, so a dead mic is obvious.
+
+<a href="docs/fork/live-words.mp4"><img src="docs/fork/live-words.webp" width="100%" alt="The recording capsule: the original shows a timer; this fork adds a waveform and the words being said"></a>
+
+**Home.** Settings opens on your latest captures: copy one, open it in Studio, fix its words or
+find it in Finder. Clicking Scrawl's icon opens it too.
+
+<a href="docs/fork/home.mp4"><img src="docs/fork/home.webp" width="100%" alt="Settings as it opens: the original on General; this fork on Home, where Copy is pressed, then Studio, which opens the editor"></a>
+
 <table>
   <tr>
     <th width="50%">Original</th>
     <th width="50%">This fork</th>
-  </tr>
-  <tr>
-    <td colspan="2"><b>Hear yourself.</b> The capsule shows your voice and words as you talk, so a dead mic is obvious.</td>
-  </tr>
-  <tr>
-    <td><img src="docs/fork/capsule-original.png" alt="Original capsule while recording: timer and modes only"></td>
-    <td><img src="docs/fork/capsule-fork.png" alt="Fork capsule while recording: a live waveform and the words being said"></td>
   </tr>
   <tr>
     <td colspan="2"><b>Backup microphones.</b> Record from several at once; each second comes from the first that hears you.</td>
@@ -45,6 +56,9 @@ Scrawl is his; this fork adds a few things on top.
 
 **And:**
 
+- **Parakeet on device**: VoiceInk's models transcribe 3 minutes of narration in about 2 s.
+- **Your names, spelled right**: approve a name once and every engine gets it right.
+- **Improve Transcript**: fix a capture's words in place.
 - **Hold the shortcut, tap `Tab`** to pick Screen, Window, Area or iPhone. Let go to record.
 - **Records what you chose last**, so one press does it again.
 - **Switch windows in the first 5 s** and it records the one you brought forward.
@@ -67,13 +81,21 @@ Then turn the new parts on in `~/.config/scrawl/config.json`:
 ```json
 {
   "liveAudio": true,
+  "transcriber": "parakeet",
   "experiments": {
+    "studio": true,
+    "improveTranscript": true,
     "rememberSelection": true,
     "showTarget": true,
     "shapeTools": true
   }
 }
 ```
+
+`"transcriber": "parakeet"` needs VoiceInk's Parakeet models
+([Transcription](#parakeet-voiceinks-models)). The clips above are made by
+`scripts/readme/make.mjs`, which films a made-up checkout and builds the original from
+`upstream/main` for the left side.
 
 <br>
 

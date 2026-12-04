@@ -1842,6 +1842,25 @@ mod tests {
         seconds: f32,
         live: &LiveDraw,
     ) -> crate::model::RgbaFrame {
+        still_live_on(
+            pipelines,
+            model,
+            pres,
+            seconds,
+            live,
+            Some([0x5a, 0x5e, 0x66]),
+        )
+    }
+
+    /// `still_live` over `back`, or with its own alpha (straight, for compositing) without one.
+    fn still_live_on(
+        pipelines: &mut MetalPipelines,
+        model: &mut PillModel,
+        pres: &Pres,
+        seconds: f32,
+        live: &LiveDraw,
+        back: Option<[u8; 3]>,
+    ) -> crate::model::RgbaFrame {
         if let Pres::Completed { label, routes, .. } = pres {
             let mut labels = model.labels;
             labels.completed = pipelines.atlas.update_completed(label).size_pt[0];
@@ -1886,15 +1905,25 @@ mod tests {
             },
             0,
         );
-        // Premultiplied BGRA over a grey backdrop.
-        let back = [0x5a_u8, 0x5e, 0x66];
+        // Premultiplied BGRA over the backdrop, or made straight.
         let mut rgba = Vec::with_capacity(bgra.len());
         for px in bgra.chunks_exact(4) {
             let a = f32::from(px[3]) / 255.0;
-            for (src, bg) in [px[2], px[1], px[0]].into_iter().zip(back) {
-                rgba.push((f32::from(src) + f32::from(bg) * (1.0 - a)).min(255.0) as u8);
+            match back {
+                Some(back) => {
+                    for (src, bg) in [px[2], px[1], px[0]].into_iter().zip(back) {
+                        rgba.push((f32::from(src) + f32::from(bg) * (1.0 - a)).min(255.0) as u8);
+                    }
+                    rgba.push(255);
+                }
+                None => {
+                    for src in [px[2], px[1], px[0]] {
+                        let straight = if a > 0.0 { f32::from(src) / a } else { 0.0 };
+                        rgba.push(straight.min(255.0) as u8);
+                    }
+                    rgba.push(px[3]);
+                }
             }
-            rgba.push(255);
         }
         crate::model::RgbaFrame {
             t_ms: 0,
@@ -2043,6 +2072,89 @@ mod tests {
             assert!(lay.b < PANEL_H);
             if let Some(dir) = &out {
                 crate::render::save_png(&frame, &dir.join(format!("{name}.png"))).unwrap();
+            }
+        }
+    }
+
+    /// The README's capsule film (`scripts/readme/`): the recording capsule at 30 fps for 6 s,
+    /// without the live rows (`before/`, as the original draws it) and with the waveform and the
+    /// words coming in (`now/`). `SCRAWL_PILL_FILM=DIR cargo test pill_film -- --ignored`.
+    #[test]
+    #[ignore = "writes the README film's frames"]
+    fn pill_film() {
+        let Some(dir) = std::env::var_os("SCRAWL_PILL_FILM").map(std::path::PathBuf::from) else {
+            return;
+        };
+        const FPS: usize = 30;
+        const SECONDS: f32 = 6.0;
+        let said = "okay so the pay button runs out of its card on a narrow window, and the \
+                    total doesn't change when I pick two";
+        let words: Vec<&str> = said.split_whitespace().collect();
+        // Speech, with a breath after "window,".
+        let level = |t: f32| -> f32 {
+            let pause = (3.2..3.7).contains(&t) || t < 0.5;
+            if pause {
+                0.0
+            } else {
+                let s = t * 9.0;
+                (0.42 + 0.38 * s.sin() * (s * 0.37).cos() + 0.12 * (s * 2.3).sin()).clamp(0.06, 1.0)
+            }
+        };
+        for (side, wave, caption) in [("before", false, false), ("now", true, true)] {
+            let out = dir.join(side);
+            std::fs::create_dir_all(&out).unwrap();
+            let mut pipelines = MetalPipelines::new(2.0).expect("MetalPipelines::new failed");
+            let mut model = PillModel::new(atlas::measure_metrics());
+            let pres = Pres::Recording {
+                chips: false,
+                has_iphone: false,
+                mode: SelectionMode::Screen,
+                live: model::Rows { wave, caption },
+                tools: model::Tools::default(),
+            };
+            let mut start = 0;
+            let mut shown: Vec<String> = Vec::new();
+            for frame in 0..(SECONDS * FPS as f32) as usize {
+                let t = frame as f32 / FPS as f32;
+                pipelines
+                    .atlas
+                    .update_clock(&format!("0:{:02}", 3 + t as u32));
+                // A bar each 0.1 s, the newest filling.
+                let bucket = t / 0.1;
+                let bars: Vec<f32> = (0..WAVE_BARS)
+                    .map(|i| level((bucket.floor() - (WAVE_BARS - 1 - i) as f32) * 0.1))
+                    .collect();
+                let live = LiveDraw {
+                    bars,
+                    filling: level(t),
+                    progress: bucket.fract(),
+                    stalled: false,
+                    placeholder: caption && t < 0.9,
+                };
+                // The words come about a second behind, a little under three a second.
+                let heard = (((t - 0.9) * 2.8).max(0.0) as usize).min(words.len());
+                let lines = if !caption {
+                    Vec::new()
+                } else if heard == 0 {
+                    vec!["Listening…".to_owned()]
+                } else {
+                    let (next, lines) = crate::live_audio::wrap(
+                        &words[..heard].join(" "),
+                        start,
+                        CAPTION_TEXT_W,
+                        CAPTION_LINES,
+                        atlas::measure_caption,
+                    );
+                    start = next;
+                    lines
+                };
+                if lines != shown {
+                    pipelines.atlas.update_caption(&lines);
+                    shown = lines;
+                }
+                let settle = if frame == 0 { 1.5 } else { 1.0 / FPS as f32 };
+                let image = still_live_on(&mut pipelines, &mut model, &pres, settle, &live, None);
+                crate::render::save_png(&image, &out.join(format!("{frame:04}.png"))).unwrap();
             }
         }
     }

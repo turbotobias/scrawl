@@ -1,0 +1,119 @@
+<!doctype html>
+<!-- A made-up shop's checkout, recorded by record-demo.mjs for the README's videos. Two bugs to point
+     at: the Pay button runs out of its card, and the total doesn't change with the quantity. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Checkout — Fernhill Bakery</title>
+<style>
+  :root { --ink: #2b2420; --soft: #7a6f66; --line: #e7e0d8; --paper: #faf7f3; --leaf: #3f7d4e; --crust: #c9853d; }
+  * { box-sizing: border-box; }
+  body { margin: 0; width: 1440px; height: 900px; overflow: hidden; background: var(--paper); color: var(--ink);
+         font: 15px/1.4 -apple-system, "SF Pro Text", system-ui, sans-serif; }
+  header { height: 64px; display: flex; align-items: center; gap: 34px; padding: 0 40px; background: #fff;
+           border-bottom: 1px solid var(--line); }
+  .logo { font-weight: 750; font-size: 20px; letter-spacing: -0.3px; display: flex; align-items: center; gap: 10px; }
+  .logo i { width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, var(--crust), #e7b36e); }
+  nav { display: flex; gap: 24px; color: var(--soft); }
+  nav b { color: var(--ink); font-weight: 600; }
+  .bag { margin-left: auto; padding: 8px 14px; border-radius: 999px; background: var(--paper); border: 1px solid var(--line); }
+  main { display: grid; grid-template-columns: 1fr 380px; gap: 32px; padding: 32px 40px; }
+  h1 { margin: 0 0 18px; font-size: 26px; letter-spacing: -0.4px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+  .shot { height: 150px; }
+  .p1 .shot { background: radial-gradient(circle at 50% 60%, #d9a35e 0 32%, #f3e3cc 33%); }
+  .p2 .shot { background: radial-gradient(circle at 45% 55%, #b86f3b 0 26%, #f1dcc6 27%); }
+  .p3 .shot { background: radial-gradient(ellipse 34% 22% at 50% 55%, #8f6a4a 0 99%, #ece2d6 100%); }
+  .p4 .shot { background: radial-gradient(ellipse 36% 18% at 50% 55%, #e0b061 0 99%, #f6ead3 100%); }
+  .p5 .shot { background: radial-gradient(circle at 50% 55%, #6d4a32 0 24%, #eadfd3 25%); }
+  .p6 .shot { background: radial-gradient(circle at 50% 55%, #f0d9a8 0 28%, #f7efe0 29%); }
+  .meta { padding: 12px 14px 14px; display: flex; justify-content: space-between; align-items: baseline; }
+  .meta b { font-weight: 600; }
+  .meta span { color: var(--soft); }
+  aside .card { padding: 22px; overflow: visible; }
+  aside h2 { margin: 0 0 14px; font-size: 18px; }
+  .line { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+  .dot { width: 40px; height: 40px; border-radius: 10px; flex: none; }
+  .line .name { flex: 1; }
+  .line .name small { display: block; color: var(--soft); }
+  .step { display: flex; align-items: center; border: 1px solid var(--line); border-radius: 999px; }
+  .step button { width: 30px; height: 30px; border: 0; background: none; font-size: 17px; color: var(--ink); border-radius: 999px; }
+  .step button:hover { background: #f1ebe4; }
+  .step output { width: 22px; text-align: center; font-weight: 600; }
+  .sum { display: flex; justify-content: space-between; padding: 7px 0; color: var(--soft); }
+  .total { display: flex; justify-content: space-between; padding: 14px 0 18px; font-size: 20px; font-weight: 700; }
+  /* the bug: wider than the card it sits in */
+  .pay { width: 400px; height: 50px; border: 0; border-radius: 12px; background: var(--leaf); color: #fff;
+         font: 600 16px -apple-system, system-ui, sans-serif; }
+  .pay:hover { background: #356c43; }
+  .pay.busy { background: #8fae97; }
+  .note { margin-top: 14px; color: var(--soft); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo"><i></i>Fernhill Bakery</div>
+  <nav><span>Bread</span><span>Pastries</span><span>Cakes</span><b>Checkout</b></nav>
+  <div class="bag">Bag · 3</div>
+</header>
+<main>
+  <section>
+    <h1>Add something for later?</h1>
+    <div class="grid">
+      <div class="card p1"><div class="shot"></div><div class="meta"><b>Sourdough loaf</b><span>£5.20</span></div></div>
+      <div class="card p2"><div class="shot"></div><div class="meta"><b>Cinnamon bun</b><span>£2.40</span></div></div>
+      <div class="card p3"><div class="shot"></div><div class="meta"><b>Dark rye</b><span>£4.80</span></div></div>
+      <div class="card p4"><div class="shot"></div><div class="meta"><b>Croissant</b><span>£2.10</span></div></div>
+      <div class="card p5"><div class="shot"></div><div class="meta"><b>Brownie</b><span>£2.90</span></div></div>
+      <div class="card p6"><div class="shot"></div><div class="meta"><b>Scone</b><span>£2.30</span></div></div>
+    </div>
+  </section>
+  <aside>
+    <div class="card" id="cart">
+      <h2>Your bag</h2>
+      <div class="line">
+        <div class="dot" style="background:#d9a35e"></div>
+        <div class="name">Sourdough loaf<small>£5.20 each</small></div>
+        <div class="step"><button>−</button><output id="qty">1</output><button id="plus">+</button></div>
+      </div>
+      <div class="line">
+        <div class="dot" style="background:#b86f3b"></div>
+        <div class="name">Cinnamon bun<small>£2.40 each</small></div>
+        <div class="step"><button>−</button><output>3</output><button>+</button></div>
+      </div>
+      <div class="sum" style="margin-top:10px"><span>Subtotal</span><span>£12.40</span></div>
+      <div class="sum"><span>Delivery</span><span>Free</span></div>
+      <div class="total" id="total"><span>Total</span><span>£12.40</span></div>
+      <button class="pay" id="pay">Pay £12.40</button>
+      <div class="note">Delivered warm on Saturday morning.</div>
+    </div>
+  </aside>
+</main>
+<img id="arrow" alt="" style="position:fixed;left:0;top:0;width:28px;height:40px;pointer-events:none;display:none;z-index:9">
+<script>
+  // the second bug: the quantity changes, the total doesn't
+  document.getElementById('plus').addEventListener('click', () => {
+    const qty = document.getElementById('qty')
+    qty.textContent = String(Number(qty.textContent) + 1)
+  })
+  document.getElementById('pay').addEventListener('click', (e) => {
+    e.currentTarget.classList.add('busy')
+    e.currentTarget.textContent = 'Processing…'
+  })
+  // record-demo.mjs draws the pointer into the "before" frames, as a recording made with the
+  // system cursor shows it
+  window.pointer = (x, y, shape) => {
+    const img = document.getElementById('arrow')
+    img.style.display = 'block'
+    if (img.dataset.shape !== shape.src) {
+      img.src = shape.src
+      img.dataset.shape = shape.src
+      img.style.width = shape.w + 'px'
+      img.style.height = shape.h + 'px'
+    }
+    img.style.transform = `translate(${x - shape.hx}px, ${y - shape.hy}px)`
+  }
+</script>
+</body>
+</html>
