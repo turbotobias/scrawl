@@ -506,29 +506,40 @@ struct ExportButton: View {
 
   var body: some View {
     Button(action: model.exportVideo) {
-      HStack(spacing: 6) {
-        switch model.exportState {
-        case .running(let progress):
-          ProgressView(value: max(0.02, progress))
-            .progressViewStyle(.circular)
-            .controlSize(.small)
-          Text("Exporting \(Int(progress * 100))%")
-            .monospacedDigit()
-        case .done:
-          Image(systemName: "checkmark")
-          Text("Exported")
-        default:
-          Image(systemName: "square.and.arrow.up")
-          Text("Export")
+      ZStack {
+        // As wide as its widest label, so nothing in the header moves while it counts.
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.small)
+          Text("Exporting 100%").monospacedDigit()
         }
+        .hidden()
+        label
       }
-      .frame(minWidth: 118)
     }
     .buttonStyle(.borderedProminent)
     .tint(accent)
     .keyboardShortcut("e", modifiers: .command)
     .disabled({ if case .running = model.exportState { return true } else { return false } }())
     .help(help)
+  }
+
+  private var label: some View {
+    HStack(spacing: 6) {
+      switch model.exportState {
+      case .running(let progress):
+        ProgressView(value: max(0.02, progress))
+          .progressViewStyle(.circular)
+          .controlSize(.small)
+        Text("Exporting \(Int(progress * 100))%")
+          .monospacedDigit()
+      case .done:
+        Image(systemName: "checkmark")
+        Text("Exported")
+      default:
+        Image(systemName: "square.and.arrow.up")
+        Text("Export")
+      }
+    }
   }
 
   private var help: String {
@@ -776,7 +787,7 @@ struct StudioInspector: View {
   @ObservedObject var model: StudioModel
 
   var body: some View {
-    ScrollView {
+    SteadyScrollView {
       VStack(alignment: .leading, spacing: 18) {
         if let index = model.selected, model.timeline.indices.contains(index) {
           selectedZoom(index)

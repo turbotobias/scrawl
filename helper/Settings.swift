@@ -24,7 +24,8 @@ import SwiftUI
 // {"action":"grant","permission":"camera"},
 // {"action":"reopen"}, {"action":"show-captures"}, {"action":"check-for-updates"},
 // {"action":"set","key":"capturesDir","value":"/Users/me/Captures"} ("" resets),
-// {"action":"tour"}, {"action":"install-cli"}, {"action":"uninstall-cli"}, {"action":"close"}.
+// {"action":"tour"}, {"action":"install-cli"}, {"action":"uninstall-cli"}, {"action":"close"},
+// and Home's (helper/Home.swift).
 
 // MARK: State
 
@@ -196,16 +197,18 @@ struct SettingsState: Decodable, Equatable {
   var updates = true
   var commandLine = SettingsCommandLine()
   var skillCommand = "bunx skills add kitlangton/scrawl"
+  var home: SettingsHome?
 
   var pasteLabel: String { shortcuts.first { $0.kind == "paste" }?.label ?? "⌥⇧V" }
   var recording: String? { shortcuts.first(where: \.recording)?.kind }
 }
 
 enum SettingsPane: String, CaseIterable {
-  case general, recording, storage, permissions, agents, about
+  case home, general, recording, storage, permissions, agents, about
 
   var title: String {
     switch self {
+    case .home: "Home"
     case .general: "General"
     case .recording: "Recording"
     case .storage: "Storage"
@@ -217,6 +220,7 @@ enum SettingsPane: String, CaseIterable {
 
   var symbol: String {
     switch self {
+    case .home: "house.fill"
     case .general: "gearshape.fill"
     case .recording: "record.circle"
     case .storage: "internaldrive.fill"
@@ -229,6 +233,7 @@ enum SettingsPane: String, CaseIterable {
   /// The icon tile's gradient, top to bottom.
   var tint: (Color, Color) {
     switch self {
+    case .home: (Color(red: 0.62, green: 0.5, blue: 1), Color(red: 0.42, green: 0.3, blue: 0.95))
     case .general, .about: (Color(white: 0.62), Color(white: 0.45))
     case .recording: (Color(red: 1, green: 0.42, blue: 0.38), Color(red: 0.92, green: 0.2, blue: 0.17))
     case .storage: (Color(red: 0.36, green: 0.66, blue: 1), Color(red: 0.16, green: 0.45, blue: 0.95))
@@ -922,7 +927,10 @@ struct SettingsView: View {
   private var sidebar: some View {
     VStack(alignment: .leading, spacing: 0) {
       if model.rendering { trafficLights } else { Spacer().frame(height: SettingsMetrics.titlebar) }
-      item(.general)
+      VStack(spacing: 2) {
+        item(.home)
+        item(.general)
+      }
       section("Settings")
       VStack(spacing: 2) {
         item(.recording)
@@ -997,11 +1005,17 @@ struct SettingsView: View {
       }
       .frame(height: SettingsMetrics.titlebar)
       switch pane {
+      // Taller than the window once there are captures.
+      case .home where !model.rendering: SteadyScrollView { HomePane(model: model) }
+      case .home:
+        HomePane(model: model)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(height: SettingsMetrics.height - SettingsMetrics.titlebar, alignment: .top)
+          .clipped()
       case .general: general
       case .recording where state.microphones != nil && !model.rendering:
         // The order of microphones makes the pane taller than the window.
-        ScrollView(.vertical) { recording.padding(.bottom, SettingsMetrics.inset) }
-          .scrollIndicators(.automatic)
+        SteadyScrollView { recording.padding(.bottom, SettingsMetrics.inset) }
       case .recording: recording
       case .storage: storage
       case .permissions: permissions
@@ -1431,7 +1445,7 @@ enum ShortcutKeys {
 
 final class SettingsWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
   static func run(arguments: [String]) -> Never {
-    let pane = option("--pane", in: arguments).flatMap(SettingsPane.init(rawValue:)) ?? .general
+    let pane = option("--pane", in: arguments).flatMap(SettingsPane.init(rawValue:)) ?? .home
     let model = SettingsModel(pane: pane, icon: Onboarding.loadIcon(option("--icon", in: arguments)))
     if let dir = option("--render", in: arguments) {
       MainActor.assumeIsolated {
@@ -1799,7 +1813,20 @@ final class SettingsWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     micOrderHex.microphones = micOrder.microphones
     var liveAudio = base
     liveAudio.liveAudio = true
+    // Home: real captures from `--home FILE` (Rust's HomeView as JSON), else made-up ones.
+    var home = base
+    home.home = option("--home", in: CommandLine.arguments)
+      .flatMap { FileManager.default.contents(atPath: $0) }
+      .flatMap { try? JSONDecoder().decode(SettingsHome.self, from: $0) }
+      ?? SettingsHome.sample
+    var homeEmpty = base
+    homeEmpty.home = SettingsHome()
+    var homeMissing = home
+    homeMissing.permissions[0].status = "denied"
     let samples: [(String, SettingsPane, SettingsState)] = [
+      ("home", .home, home),
+      ("home-empty", .home, homeEmpty),
+      ("home-missing", .home, homeMissing),
       ("general", .general, base),
       ("general-held", .general, base),
       ("general-listening", .general, listening),

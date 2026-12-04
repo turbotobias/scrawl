@@ -604,6 +604,7 @@ fn open_login_items_settings() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Pane {
+    Home,
     General,
     Recording,
     Storage,
@@ -641,6 +642,8 @@ pub struct View {
     pub updates: bool,
     pub command_line: CommandLineView,
     pub skill_command: &'static str,
+    /// Home: the latest captures and the activity strip, once read.
+    pub home: Option<crate::home::HomeView>,
 }
 
 /// The "Command-line tool" row.
@@ -1107,7 +1110,30 @@ pub enum Action {
     /// Link `scrawl` into a folder on PATH, or remove that link.
     InstallCli,
     UninstallCli,
+    /// Home: start recording, or choose what to record.
+    Record,
+    ChooseTarget,
+    /// Home: something to do with one capture.
+    Capture {
+        op: CaptureOp,
+        path: PathBuf,
+    },
     Close,
+}
+
+/// What Home can do with a capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureOp {
+    /// Onto the clipboard, as ⌥⇧V would paste it.
+    Copy,
+    /// The review window.
+    Inspect,
+    Studio,
+    /// Improve Transcript.
+    Fix,
+    /// Show in Finder.
+    Reveal,
 }
 
 /// What the app does with an action.
@@ -1129,6 +1155,14 @@ pub enum Effect {
     Parakeet,
     Relaunch,
     Tour,
+    /// Home's Record: start recording (the window gets out of the way first).
+    Record,
+    ChooseTarget,
+    Copy(PathBuf),
+    Reveal(PathBuf),
+    Inspect(PathBuf),
+    Studio(PathBuf),
+    Improve(PathBuf),
     Close,
 }
 
@@ -1156,7 +1190,15 @@ pub struct Panel {
     captures_size: Option<u64>,
     /// The connected microphones, once listed (`mic::Watch` keeps them fresh).
     inputs: Option<crate::mic::Inputs>,
+    home: Option<crate::home::HomeView>,
+    /// The capture Home copied last, and when (it shows Copied for `COPIED_FOR`).
+    copied: Option<(String, std::time::Instant)>,
+    /// The capture Studio is opening, until its window is up.
+    opening: Option<String>,
 }
+
+/// How long a capture Home copied says so.
+const COPIED_FOR: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Panel {
     #[cfg(test)]
@@ -1174,6 +1216,21 @@ impl Panel {
 
     pub fn set_inputs(&mut self, inputs: crate::mic::Inputs) {
         self.inputs = Some(inputs);
+    }
+
+    pub fn set_home(&mut self, home: crate::home::HomeView) {
+        self.home = Some(home);
+    }
+
+    fn home_view(&self) -> Option<crate::home::HomeView> {
+        let mut home = self.home.clone()?;
+        home.copied = self
+            .copied
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < COPIED_FOR)
+            .map(|(path, _)| path.clone());
+        home.opening = self.opening.clone();
+        Some(home)
     }
 
     pub fn on(&mut self, action: Action, host: &mut dyn Host) -> Effect {
@@ -1253,6 +1310,28 @@ impl Panel {
                 }
             }
             Action::ShowCaptures => Effect::ShowCaptures,
+            Action::Record => Effect::Record,
+            Action::ChooseTarget => Effect::ChooseTarget,
+            Action::Capture { op, path } => {
+                // Only a capture: a folder with its scrawl.json.
+                if !path.join("scrawl.json").is_file() {
+                    return Effect::None;
+                }
+                let shown = path.to_string_lossy().into_owned();
+                match op {
+                    CaptureOp::Copy => {
+                        self.copied = Some((shown, std::time::Instant::now()));
+                        Effect::Copy(path)
+                    }
+                    CaptureOp::Inspect => Effect::Inspect(path),
+                    CaptureOp::Studio => {
+                        self.opening = Some(shown);
+                        Effect::Studio(path)
+                    }
+                    CaptureOp::Fix => Effect::Improve(path),
+                    CaptureOp::Reveal => Effect::Reveal(path),
+                }
+            }
             Action::CheckForUpdates => Effect::CheckForUpdates,
             Action::Tour => Effect::Tour,
             Action::InstallCli => {
@@ -1580,6 +1659,7 @@ impl Panel {
                 self.cli_error.as_deref(),
             ),
             skill_command: SKILL_COMMAND,
+            home: self.home_view(),
         }
     }
 }
@@ -1598,6 +1678,17 @@ fn check_for_updates() {
     crate::sparkle::check_for_updates();
     #[cfg(not(target_os = "macos"))]
     let _ = crate::handoff::open_path(Path::new(RELEASES_URL));
+}
+
+/// Shows a capture selected in Finder (on Windows, opens its folder).
+fn reveal(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .status();
+    #[cfg(not(target_os = "macos"))]
+    let _ = crate::handoff::open_path(path);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1652,6 +1743,10 @@ pub enum Event {
     Microphones(crate::mic::Inputs),
     /// Something outside the window may have changed (Hex, the login item): redraw.
     Tick,
+    /// The captures, read again.
+    Home(crate::home::HomeView),
+    /// The Studio window Home asked for is up (or failed to open).
+    StudioOpened,
     Exited,
 }
 
@@ -1705,6 +1800,13 @@ impl Session {
                     let size =
                         crate::retention::captures_size(&crate::handoff::default_captures_dir());
                     poll(Event::CapturesSize(size));
+                }
+                // A capture made or removed shows on Home within a few seconds.
+                if n % 3 == 0 {
+                    poll(Event::Home(crate::home::read(
+                        &crate::handoff::default_captures_dir(),
+                        crate::now_epoch_ms(),
+                    )));
                 }
                 if let Some(grants) = crate::onboarding::read_grants()
                     && alive.load(Ordering::Acquire)
@@ -1800,6 +1902,14 @@ impl Session {
                 self.panel.set_inputs(inputs);
                 Effect::None
             }
+            Event::Home(home) => {
+                self.panel.set_home(home);
+                Effect::None
+            }
+            Event::StudioOpened => {
+                self.panel.opening = None;
+                Effect::None
+            }
             Event::Tick => Effect::None,
             Event::Exited => {
                 self.panel.on(Action::Close, host);
@@ -1832,6 +1942,17 @@ impl Session {
             }
             Effect::CheckForUpdates => {
                 check_for_updates();
+                Effect::None
+            }
+            Effect::Copy(path) => {
+                if let Err(error) = crate::handoff::copy_bundle_to_clipboard(&path) {
+                    crate::capture::scrawl_log(format!("settings: could not copy: {error:#}"));
+                    self.panel.copied = None;
+                }
+                Effect::None
+            }
+            Effect::Reveal(path) => {
+                reveal(&path);
                 Effect::None
             }
             Effect::Measure => {

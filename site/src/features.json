@@ -707,6 +707,16 @@
     },
 
     {
+      "id": "home",
+      "group": "settings",
+      "name": "Home",
+      "says": "The page Settings opens on, and what clicking Scrawl's icon while it runs opens: Record and Choose, captures per day for two weeks, and the six latest captures to copy, open, edit in Studio, fix or show in Finder.",
+      "status": "main",
+      "platforms": ["mac"],
+      "added": "2026-12-04",
+      "docs": ["README.md#settings", "docs/onboarding-and-settings.md"]
+    },
+    {
       "id": "settings-window",
       "group": "settings",
       "name": "Settings window",

@@ -251,7 +251,12 @@ granted and each on-demand sheet: `target/debug/scrawl-helper onboarding --rende
 
 ## Settings
 
-**Settings…** in the menu bar (⌘, while the menu is open) opens a small window with six panes:
+**Settings…** in the menu bar (⌘, while the menu is open), or opening Scrawl again from its icon in
+Finder, Launchpad or Spotlight while it runs, opens a small window on **Home**: Record and Choose
+(what to record), how many captures you made each day for two weeks, and your six latest captures,
+each with its contact sheet, length, what you said first, and buttons to copy it for your agent,
+open it, edit it in Studio (with the `studio` experiment), fix its words (with `improveTranscript`)
+or show it in Finder. On macOS, six more panes:
 
 - **General**: Launch at login, Send dev-site captures to OpenCode, and the two shortcuts, Record
   (`⌥⇧S`) and Paste last capture (`⌥⇧V`, which can be turned off).

@@ -568,17 +568,26 @@ fn start_improve(bundle: PathBuf) {
     }
 }
 
-/// Opens the latest capture in Studio; the editor runs on its own thread until its window closes.
-fn start_studio() {
+/// Opens a capture (`latest` works) in Studio; the editor runs on its own thread until its window
+/// closes. `opened` runs once the window is up, or at once when it can't open (one is already).
+fn start_studio(bundle: PathBuf, opened: impl FnOnce() + Send + 'static) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static OPEN: AtomicBool = AtomicBool::new(false);
     if OPEN.swap(true, Ordering::SeqCst) {
+        opened();
         return;
     }
+    let (sender, receiver) = flume::bounded::<Box<dyn FnOnce() + Send>>(1);
+    let _ = sender.send(Box::new(opened));
     let spawned = std::thread::Builder::new()
         .name("scrawl-studio".into())
-        .spawn(|| {
-            if let Err(error) = crate::studio::editor::open(std::path::Path::new("latest"), None) {
+        .spawn(move || {
+            let opened = || {
+                if let Ok(opened) = receiver.try_recv() {
+                    opened();
+                }
+            };
+            if let Err(error) = crate::studio::editor::open(&bundle, None, opened) {
                 scrawl_log(format!("Studio failed: {error:#}"));
             }
             OPEN.store(false, Ordering::SeqCst);
@@ -1251,6 +1260,44 @@ impl ScrawlCoordinator {
                 crate::onboarding::Step::Welcome,
                 self.grants.clone(),
             )),
+            // Home's Record and Choose: Settings closes first, so it isn't in the recording.
+            effect @ (Effect::Record | Effect::ChooseTarget) => {
+                self.settings = None;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let _ = this.update(cx, |coord, cx| {
+                        if coord.is_recording() || coord.is_processing() || coord.is_selecting() {
+                            return;
+                        }
+                        if effect == Effect::Record {
+                            coord.record_or_finish(cx);
+                        } else {
+                            coord.begin_target_selection(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            Effect::Inspect(path) => {
+                if let Ok(bundle) = crate::handoff::load_bundle(&path) {
+                    self.mark_handled(&bundle.0);
+                    self.set_review_bundle(bundle, None);
+                    let entity = cx.entity().clone();
+                    cx.defer(move |cx| open_review_window(&entity, cx));
+                    cx.notify();
+                }
+            }
+            Effect::Studio(path) => {
+                let sender = self.telemetry.ui_sender.clone();
+                start_studio(path, move || {
+                    let _ = sender.send(LiveOverlayEvent::Settings(
+                        crate::settings::Event::StudioOpened,
+                    ));
+                });
+            }
+            Effect::Improve(path) => start_improve(path),
             Effect::Relaunch => {
                 self.settings = None;
                 crate::onboarding::relaunch();
@@ -6062,6 +6109,11 @@ pub fn run_app(
     screenshot_out: Option<PathBuf>,
 ) {
     let app = Application::new().with_assets(crate::icons::Assets);
+    // Opening Scrawl again (its icon in Finder, Launchpad or Spotlight) while it runs: Home.
+    let (reopen_sender, reopened) = flume::unbounded::<()>();
+    app.on_reopen(move |_| {
+        let _ = reopen_sender.send(());
+    });
     app.run(move |cx: &mut App| {
         scrawl_log(format!("run_app started pid={}", std::process::id()));
         platform::keep_alive(cx);
@@ -6144,6 +6196,11 @@ pub fn run_app(
                         shown_status = status;
                     }
                     platform::poll_status_bar();
+                    while reopened.try_recv().is_ok() {
+                        loop_coord.update(cx, |coord, _| {
+                            coord.open_settings(Some(crate::settings::Pane::Home))
+                        });
+                    }
                     crate::onboarding_window::poll(cx);
                     crate::settings_window::poll(cx);
                     if let Some(ref rx) = menu_rx {
@@ -6189,7 +6246,7 @@ pub fn run_app(
                                     }
                                 }
                                 MenuAction::ExportVideo => start_video_export(),
-                                MenuAction::OpenStudio => start_studio(),
+                                MenuAction::OpenStudio => start_studio("latest".into(), || {}),
                                 MenuAction::ImproveTranscript => {
                                     start_improve(PathBuf::from("latest"))
                                 }

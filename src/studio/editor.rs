@@ -228,8 +228,30 @@ fn export_in_background(
 }
 
 /// Opens the editor on a bundle (`latest` works) and runs it until the window closes. `render`
-/// draws the window to a PNG instead (at a video time) and returns.
-pub fn open(bundle: &Path, render: Option<(PathBuf, Option<u64>)>) -> Result<()> {
+/// draws the window to a PNG instead (at a video time) and returns. `opened` runs once the
+/// window has what it shows (or the editor gave up).
+pub fn open(
+    bundle: &Path,
+    render: Option<(PathBuf, Option<u64>)>,
+    opened: impl FnOnce(),
+) -> Result<()> {
+    let mut opened = Some(opened);
+    let result = run(bundle, render, &mut || {
+        if let Some(opened) = opened.take() {
+            opened();
+        }
+    });
+    if let Some(opened) = opened.take() {
+        opened();
+    }
+    result
+}
+
+fn run(
+    bundle: &Path,
+    render: Option<(PathBuf, Option<u64>)>,
+    opened: &mut dyn FnMut(),
+) -> Result<()> {
     let (dir, bundle) = crate::handoff::load_bundle(bundle)?;
     let mut source = export::Source::open(&dir, &bundle)?;
     // Reading the layout from the video takes a while on a long recording: the window opens
@@ -288,6 +310,7 @@ pub fn open(bundle: &Path, render: Option<(PathBuf, Option<u64>)>) -> Result<()>
             "state": state,
         }),
     );
+    opened();
 
     let session = Arc::new(Mutex::new(session));
     if let Some((dir, video, duration_ms)) = read_layout {

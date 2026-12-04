@@ -771,6 +771,33 @@ final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
   override func acceptsFirstMouse(for _: NSEvent?) -> Bool { true }
 }
 
+/// A vertical scroll view whose content keeps one width whether or not its scroll bar shows.
+/// With classic scroll bars (a mouse connected, or "Always" in System Settings) the bar takes
+/// width only while the content overflows; text that wraps narrower makes the content taller,
+/// which brings the bar, which narrows the text again, so the bar comes and goes on every layout
+/// and the content's width flickers with it. This lays the content out as if the bar were there.
+struct SteadyScrollView<Content: View>: View {
+  @ViewBuilder var content: Content
+  @State private var style = NSScroller.preferredScrollerStyle
+
+  var body: some View {
+    GeometryReader { geo in
+      ScrollView(.vertical) {
+        content
+          .frame(width: max(0, geo.size.width - gutter), alignment: .leading)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in
+      style = NSScroller.preferredScrollerStyle
+    }
+  }
+
+  private var gutter: CGFloat {
+    style == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+  }
+}
+
 /// The keyboard for a helper window (onboarding, Settings). These helpers are menu bar
 /// (accessory) apps with no main menu, so ⌘W would do nothing, and when one exits macOS picks
 /// some app to come forward. This closes on ⌘W and gives the keyboard back to the app that was

@@ -266,7 +266,8 @@ const ORANGE: Tint = (0xff9e4d, 0xf2701f);
 
 fn pane_title(pane: Pane) -> &'static str {
     match pane {
-        Pane::General => "General",
+        // Home is the macOS window's start page; here General stands in for it.
+        Pane::Home | Pane::General => "General",
         Pane::Recording => "Recording",
         Pane::Storage => "Storage",
         Pane::Permissions => "Permissions",
@@ -277,7 +278,7 @@ fn pane_title(pane: Pane) -> &'static str {
 
 fn pane_icon(pane: Pane) -> (&'static str, Tint) {
     match pane {
-        Pane::General => (crate::icons::GEAR, GREY),
+        Pane::Home | Pane::General => (crate::icons::GEAR, GREY),
         Pane::Recording => (crate::icons::RECORD, RED),
         Pane::Storage => (crate::icons::DRIVE, BLUE),
         Pane::Permissions => (crate::icons::HAND, GREEN),
@@ -394,7 +395,7 @@ fn open(request: Request, cx: &mut App) {
                 .detach();
                 SettingsWindow {
                     state: None,
-                    pane: pane.unwrap_or(Pane::General),
+                    pane: pane.filter(|p| *p != Pane::Home).unwrap_or(Pane::General),
                     events,
                     focus,
                     live: gpui::Modifiers::default(),
@@ -428,9 +429,13 @@ impl SettingsWindow {
             "show" => {
                 if let Some(pane) = message["pane"]
                     .as_str()
-                    .and_then(|p| serde_json::from_value(p.into()).ok())
+                    .and_then(|p| serde_json::from_value::<Pane>(p.into()).ok())
                 {
-                    self.pane = pane;
+                    self.pane = if pane == Pane::Home {
+                        Pane::General
+                    } else {
+                        pane
+                    };
                 }
                 window.activate_window();
             }
@@ -859,7 +864,7 @@ impl SettingsWindow {
     fn content(&self, theme: Theme, state: &ViewState, cx: &mut Context<Self>) -> Stateful<Div> {
         let (path, tint) = pane_icon(self.pane);
         let body = match self.pane {
-            Pane::General => self.general(theme, state, cx),
+            Pane::Home | Pane::General => self.general(theme, state, cx),
             Pane::Recording => self.recording_pane(theme, state, cx),
             Pane::Storage => self.storage(theme, state, cx),
             Pane::Permissions => self.permissions(theme, state, cx),

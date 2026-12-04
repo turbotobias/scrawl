@@ -20,6 +20,7 @@ mod handoff;
 #[cfg_attr(target_os = "windows", path = "win/helper.rs")]
 mod helper;
 mod hex;
+mod home;
 mod icons;
 mod improve;
 mod inbox;
@@ -2314,7 +2315,7 @@ fn main() -> Result<()> {
             TuneCommand::Rust => ui::TuneAction::Rust,
         }),
         Command::Studio { bundle, render, at } => {
-            studio::editor::open(&bundle, render.map(|path| (path, at)))
+            studio::editor::open(&bundle, render.map(|path| (path, at)), || {})
         }
         Command::Improve { bundle, text } => {
             let outcome = match text {
