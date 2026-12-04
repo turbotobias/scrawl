@@ -12,7 +12,8 @@
 // - live-words: the recording capsule, drawn offscreen by `cargo test pill_film` (Metal), without
 //   and with the waveform and the words.
 // - home: Settings as each opens (`scrawl-helper settings --render`), with made-up captures for
-//   Home; Copy, then Studio, which opens the editor (`scrawl studio --render`).
+//   Home; the picture goes closer to the latest one, Copy is pressed, and it comes back to where it
+//   began, so the loop has no seam.
 // Each: `<name>.mp4`, `<name>.webp` (shown inline) and `<name>-poster.webp`. Open a few frames of
 // each before committing them.
 import { execFileSync } from 'node:child_process'
@@ -138,34 +139,33 @@ if (only.includes('home')) {
   const general = render('original', upstream, null)
   const plain = render('home', fork, home)
   const copied = render('copied', fork, { ...home, copied: recent[0].path })
-  const studio = join(dir, 'studio.png')
-  run(join(fork, 'scrawl'), ['studio', join(demo, 'now.scrawl'), '--render', studio, '--at', '4600'])
-  // Settings renders are 1240 × 984 (896 for the original's General); the Studio editor 2480 × 1600.
-  const k = PANE[0] / 1240
-  const scroll = (t) => 190 * ease(t, 0.5, 1.4)
-  const at = (x, y, t) => [x * k, (y - scroll(t)) * k]
-  const copy = [504, 786]
-  const film = [560, 786]
-  const hand = (t) =>
-    finger(
-      [[0.6, ...at(700, 600, 1.4)], [1.5, ...at(...copy, 1.4)], [2.3, ...at(...copy, 1.4)], [3.0, ...at(...film, 1.4)], [3.4, ...at(...film, 1.4)]],
-      [1.75, 3.2],
-      t,
-    )
-  const opened = (t) => ease(t, 3.45, 3.95)
+  // Settings renders are 1240 × 984 (896 for the original's General), two pixels to the point.
+  // Both panes open on all of Settings. Then the right one goes twice as close, to the latest
+  // capture and half of the one beside it; Copy is pressed there and shows its tick for the 2 s the
+  // app does (`COPIED_FOR`); and the picture comes back to where it began, which is the loop's seam.
+  const wide = cover(1240, 984, ...PANE)
+  const close = { sx: 420, sy: 441, sw: 620, sh: (620 * PANE[1]) / PANE[0] }
+  const T = { closer: [1.4, 2.4], tap: 3.3, back: [5.3, 6.1], end: 6.5 }
+  // a zoom at an even rate, about the one point the two rectangles share
+  const camera = (t) => {
+    const u = ease(t, ...T.closer) - ease(t, ...T.back)
+    const sw = wide.sw * (close.sw / wide.sw) ** u
+    const r = (sw - wide.sw) / (close.sw - wide.sw)
+    return { ...wide, sx: wide.sx + (close.sx - wide.sx) * r, sy: wide.sy + (close.sy - wide.sy) * r, sw, sh: (sw * PANE[1]) / PANE[0] }
+  }
+  const ticked = (t) => t >= T.tap + 0.05 && t < T.tap + 0.05 + 2
+  // the finger, placed in the close picture: in over the card, onto Copy, and off below once it has pressed
+  const on = (x, y) => [((x - close.sx) * PANE[0]) / close.sw, ((y - close.sy) * PANE[1]) / close.sh]
+  const copy = on(504, 786)
+  const hand = (t) => finger([[2.3, ...on(640, 700)], [3.0, ...copy], [3.5, ...copy], [3.85, copy[0] + 70, copy[1] + 70]], [T.tap], t)
   await compose({
     out: join(out, 'home'),
     size: PANE,
-    frames: Math.round(6.6 * 30),
+    frames: Math.round(T.end * 30),
+    fade: 0,
     scene: (i, t) => [
       { layers: [{ src: general, ...cover(1240, 896, ...PANE) }] },
-      {
-        layers: [
-          { src: t < 1.8 ? plain : copied, ...cover(1240, 984, ...PANE, scroll(t)) },
-          ...(opened(t) > 0 ? [{ src: studio, ...cover(2480, 1600, ...PANE), alpha: opened(t) }] : []),
-        ],
-        ...hand(t),
-      },
+      { layers: [{ src: ticked(t) ? copied : plain, ...camera(t) }], ...hand(t) },
     ],
   })
 }

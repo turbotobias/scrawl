@@ -31,7 +31,7 @@ transcribes, so a dead mic is obvious.
 **Home.** Settings opens on your latest captures: copy one, open it in Studio, fix its words or
 find it in Finder. Clicking Scrawl's icon opens it too.
 
-<a href="docs/fork/home.mp4"><img src="docs/fork/home.webp" width="100%" alt="Settings as it opens: the original on General; this fork on Home, where Copy is pressed, then Studio, which opens the editor"></a>
+<a href="docs/fork/home.mp4"><img src="docs/fork/home.webp" width="100%" alt="Settings as it opens: the original on General; this fork on Home, where the picture goes closer to the latest capture and Copy is pressed"></a>
 
 <table>
   <tr>

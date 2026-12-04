@@ -2,9 +2,9 @@
 // `scripts/changelog/compose.mjs`): paper, two panes side by side, Before on the left in a quiet pill
 // and Now on the right in ink with a green dot, each pane rounded with a soft shadow, and the finger
 // as its own layer: a soft disc that presses and rings where it lands. The end crossfades back to
-// the first frame, so it loops.
+// the first frame, so it loops (`fade: 0` for a scene that comes back to its first frame by itself).
 //
-// `compose({ out, panes: [label, label], size: [w, h], frames, scene })`: `scene(i, t)` returns, per
+// `compose({ out, labels: [label, label], size: [w, h], frames, fade, scene })`: `scene(i, t)` returns, per
 // pane, `{ layers: [{ src, sx, sy, sw, sh, dx, dy, dw, dh, alpha? }], finger?: { x, y, press, alpha },
 // rings?: [{ x, y, k }] }` in pane coordinates (`src` an image file; `s*` its pixels, omitted for
 // all of it). Writes `<out>.mp4` (H.264), `<out>.webp` (animated, for the README to show inline)
@@ -124,7 +124,7 @@ const draw = async ({ size, panes, fadeTo, colors }) => {
   return canvas.toDataURL('image/jpeg', 0.93)
 }
 
-export const compose = async ({ out, labels = ['Before', 'Now'], size: [w, h], frames, fps = 30, scene, webpWidth = 1120, webpFps = 20 }) => {
+export const compose = async ({ out, labels = ['Before', 'Now'], size: [w, h], frames, fps = 30, fade = FADE, scene, webpWidth = 1120, webpFps = 20 }) => {
   const size = { width: MARGIN * 2 + w * 2 + GAP, height: MARGIN + LABEL + h + MARGIN }
   const place = (i) => ({ x: MARGIN + i * (w + GAP), y: MARGIN + LABEL, w, h, label_y: MARGIN })
   const tmp = mkdtempSync(join(tmpdir(), 'scrawl-readme-'))
@@ -140,12 +140,12 @@ export const compose = async ({ out, labels = ['Before', 'Now'], size: [w, h], f
       ...pane,
       layers: pane.layers.map((layer) => ({ ...layer, src: pathToFileURL(layer.src).href })),
     }))
-  const fade = Math.round(FADE * fps)
+  const fading = Math.round(fade * fps)
   const first = panesAt(0)
   const dir = join(tmp, 'frames')
   mkdirSync(dir)
   for (let i = 0; i < frames; i++) {
-    const k = i >= frames - fade ? (i - (frames - fade) + 1) / fade : 0
+    const k = i >= frames - fading ? (i - (frames - fading) + 1) / fading : 0
     const url = await page.evaluate(draw, {
       size,
       panes: panesAt(i),
