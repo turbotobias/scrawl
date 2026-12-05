@@ -181,6 +181,10 @@ cargo run -- route --url http://localhost:5173/
 cargo run -- record --iphone --duration 8
 cargo run -- devices
 
+# Record a window without sound, beside whatever else is recording (the running app records it); Ctrl-C ends it early
+cargo run -- record --window Simulator --duration 60 --out /tmp/take.scrawl
+cargo run -- live
+
 # Build a bundle from a ScrawlKit in-app recording (newest pair in ~/Downloads by default)
 cargo run -- import
 cargo run -- import ~/Downloads/20261013T164000.mp4 --timeline ~/Downloads/20261013T164000.json
@@ -252,7 +256,8 @@ screen. It only does that once in two minutes (`relaunchedAt` in the config); if
 still can't capture, the row's button becomes **Reopen Scrawl**. The relaunch waits for this copy
 to exit and opens the app without `-n`, so if macOS's Quit & Reopen got there first there's still
 one Scrawl. `scrawl sck-probe [--watch SECONDS]` and `scrawl-helper sck-probe` try the same
-capture from the command line.
+capture from the command line (`scrawl sck-probe` exits 75 while Scrawl is running: one process
+per build has ScreenCaptureKit, see `docs/capture.md`).
 
 Progress is `"onboarding"` in `~/.config/scrawl/config.json`, including the screen the tour is on,
 so it picks up there whatever quits Scrawl. Once seen, the tour only comes back from **Welcome

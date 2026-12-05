@@ -89,6 +89,10 @@ fn card(path: &Path, made: u64) -> Option<Recent> {
         });
     }
     let bundle: ScrawlBundle = serde_json::from_slice(&std::fs::read(&json).ok()?).ok()?;
+    // What `scrawl record` filmed beside the app is an automation's take, not the person's.
+    if bundle.automated {
+        return None;
+    }
     let title = bundle
         .target
         .app
@@ -218,6 +222,13 @@ mod tests {
             "old",
         );
         std::fs::create_dir_all(&dir.join("not-a-capture")).unwrap();
+        // The newest of all, filmed by `scrawl record` without sound: counted, never a card.
+        let take = bundle(&dir, "scrawl-1799999500000-d", "Simulator", "");
+        let manifest = take.join("scrawl.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        json["automated"] = true.into();
+        std::fs::write(&manifest, json.to_string()).unwrap();
         let home = read(&dir, now);
         let titles: Vec<&str> = home.recent.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(titles, ["Safari", "Xcode", "Notes"]);
@@ -234,10 +245,10 @@ mod tests {
                 .ends_with("contact-sheet.png")
         );
         assert!(!home.recent[0].video);
-        assert_eq!(home.total, 3);
+        assert_eq!(home.total, 4);
         assert_eq!(
             home.times,
-            [1_799_999_000_000, 1_799_990_000_000],
+            [1_799_999_500_000, 1_799_999_000_000, 1_799_990_000_000],
             "only the last 14 days"
         );
         let _ = std::fs::remove_dir_all(&dir);

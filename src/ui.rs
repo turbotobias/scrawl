@@ -870,6 +870,52 @@ struct ActiveRecording {
     bundle_dir: PathBuf,
     source: CaptureSource,
     _metal_overlay: Option<LaserOverlay>,
+    /// Its place among the live recordings, kept until its bundle is built.
+    live: Option<crate::live::Live>,
+}
+
+/// The person's recording joins the live ones (`crate::live`): recovery and an install leave its
+/// bundle alone, and a `scrawl record` that has the microphone is asked to stop.
+fn live_recording(bundle_dir: &std::path::Path) -> Option<crate::live::Live> {
+    let live = crate::live::begin(crate::live::Claim {
+        app: true,
+        bundle: Some(bundle_dir.to_owned()),
+        voice: true,
+        ..Default::default()
+    })?;
+    live.make_way(|claim| claim.voice);
+    Some(live)
+}
+
+/// Whether this process may begin a capture. A review window beside the app (`scrawl preview`)
+/// never does: recording is the app's. And the app's own waits a moment for a `scrawl recorder`
+/// that still has ScreenCaptureKit to leave, or that one's exit would end this video
+/// (`crate::recorder`).
+fn recording_is_ours() -> bool {
+    if crate::live::is_guest() {
+        scrawl_log("not recording: this is a review window beside Scrawl, which records");
+        return false;
+    }
+    if !crate::recorder::ready(Duration::from_secs(5)) {
+        scrawl_log("recorder: another process still has ScreenCaptureKit; recording all the same");
+    }
+    true
+}
+
+/// How long an iPhone may take to begin its movie. A press of the shortcut in that time is the
+/// one that started it arriving again, not a wish to end a capture with nothing in it.
+const PHONE_START: Duration = Duration::from_secs(5);
+
+/// How long a capture has been recording, as the shortcut sees it (a press within
+/// `shortcut::DOUBLE_PRESS_MS` of the start is ignored). `phone` is an iPhone capture's
+/// (`has_recording`, `elapsed_ms`): it records from when its movie begins, a moment after the
+/// press, and one that hasn't begun within `PHONE_START` can be ended like any other.
+fn recording_age_ms(since_press: Duration, phone: Option<(bool, u64)>) -> u64 {
+    match phone {
+        Some((false, _)) if since_press < PHONE_START => 0,
+        Some((true, movie_ms)) if movie_ms > 0 => movie_ms,
+        _ => since_press.as_millis() as u64,
+    }
 }
 
 impl ActiveRecording {
@@ -1452,8 +1498,12 @@ impl ScrawlCoordinator {
     fn activity(&self) -> crate::shortcut::Activity {
         use crate::shortcut::Activity;
         if let Some(rec) = &self.active_recording {
+            let phone = match &rec.source {
+                CaptureSource::Phone(phone) => Some((phone.has_recording(), phone.elapsed_ms())),
+                _ => None,
+            };
             Activity::Recording {
-                elapsed_ms: rec.started.elapsed().as_millis() as u64,
+                elapsed_ms: recording_age_ms(rec.started.elapsed(), phone),
             }
         } else if self.is_processing() {
             Activity::Processing
@@ -1490,7 +1540,11 @@ impl ScrawlCoordinator {
             // An Esc from before this press doesn't cancel it.
             self.telemetry.take_escape();
         }
+        let recording = matches!(activity, crate::shortcut::Activity::Recording { .. });
         let action = self.shortcut.press(activity);
+        if recording && action == crate::shortcut::Action::None {
+            scrawl_log("shortcut ignored: the recording has only just begun");
+        }
         self.apply_shortcut(action, cx);
         if self.shortcut.is_pending() && self.pressed_at.is_none() {
             self.pressed_at = Some(Instant::now());
@@ -3172,7 +3226,7 @@ impl ScrawlCoordinator {
         let standing_in = self.standing_in.take();
         let switchable =
             std::mem::take(&mut self.switchable_start) && target.mode == CaptureMode::Window;
-        if self.is_recording() || self.is_processing() {
+        if self.is_recording() || self.is_processing() || !recording_is_ours() {
             return;
         }
         if self.lab {
@@ -3304,6 +3358,7 @@ impl ScrawlCoordinator {
         self.active_recording = Some(ActiveRecording {
             started: Instant::now(),
             target,
+            live: live_recording(&bundle_dir),
             bundle_dir,
             source: CaptureSource::Screen {
                 session: screen_session,
@@ -3364,6 +3419,7 @@ impl ScrawlCoordinator {
             bundle_dir: PathBuf::new(),
             source: CaptureSource::Lab,
             _metal_overlay: None,
+            live: None,
         });
         self.present_recording_island(cx);
     }
@@ -3372,7 +3428,7 @@ impl ScrawlCoordinator {
     /// window's on-screen rect is the capture target, so the laser, ink, pins and clicks over it
     /// normalize straight into phone-screen coordinates (kept current as the window moves).
     pub fn start_recording_iphone(&mut self, cx: &mut Context<Self>) {
-        if self.is_recording() || self.is_processing() {
+        if self.is_recording() || self.is_processing() || !recording_is_ours() {
             return;
         }
         scrawl_log("start_recording_iphone invoked");
@@ -3464,6 +3520,7 @@ impl ScrawlCoordinator {
         self.active_recording = Some(ActiveRecording {
             started: Instant::now(),
             target,
+            live: live_recording(&bundle_dir),
             bundle_dir,
             source: CaptureSource::Phone(session),
             _metal_overlay: metal_overlay,
@@ -3509,6 +3566,7 @@ impl ScrawlCoordinator {
         let bundle_dir = rec.bundle_dir;
         let target = rec.target;
         let source = rec.source;
+        let mut live = rec.live;
         // Drop the Metal overlay immediately on the main thread so the screen frame clears,
         // and morph the Dynamic Island into the compact spinning "Processing…" state while
         // media teardown, transcription, and PNG encoding run on a background worker.
@@ -3576,6 +3634,9 @@ impl ScrawlCoordinator {
                         } => (session, audio, windows, pointer),
                         CaptureSource::Phone(session) => {
                             let finalized = session.stop().and_then(|recording| {
+                                if let Some(live) = live.as_mut() {
+                                    live.building();
+                                }
                                 crate::phone::finalize_live_capture(
                                     &bundle_dir,
                                     recording,
@@ -3586,6 +3647,8 @@ impl ScrawlCoordinator {
                             });
                             if let Err(error) = &finalized {
                                 scrawl_log(format!("iPhone capture failed: {error:#}"));
+                                // Nothing was recorded: an empty folder is not a capture.
+                                let _ = std::fs::remove_dir(&bundle_dir);
                             }
                             let duration_ms =
                                 finalized.as_ref().map_or(0, |(_, b, _)| b.duration_ms);
@@ -3629,6 +3692,9 @@ impl ScrawlCoordinator {
                     });
                     activity.stop_started = Some(stop_started);
                     activity.stop_ms = Some(stop_started.elapsed().as_millis() as u64);
+                    if let Some(live) = live.as_mut() {
+                        live.building();
+                    }
                     if let Some(pointer) = pointer {
                         pointer.finish(&bundle_dir);
                     }
@@ -6120,17 +6186,29 @@ pub fn run_app(
         // ⌘W, Esc, the close button or Scrawl itself: every way a window closes ends up here.
         cx.on_window_closed(|cx| cx.defer(platform::hand_back_keys))
             .detach();
+        // One Scrawl on this Mac owns the shortcuts and the background work. `scrawl preview`
+        // shows its window and its own menu bar item, beside the app or without it.
+        let host = crate::live::host(Duration::ZERO);
         let (ui_sender, ui_receiver) = flume::unbounded();
-        crate::phone::start_ingest_server(ui_sender.clone());
+        if host {
+            crate::phone::start_ingest_server(ui_sender.clone());
+            // ScreenCaptureKit is one process's per build: the app records for every
+            // `scrawl record` beside its own captures.
+            crate::recorder::serve_app(Arc::new(crate::record_screen));
+        }
         let telemetry = SharedCaptureTelemetry::new(ui_sender);
-        install_global_hotkeys(&telemetry);
-        start_global_input_tap(Arc::clone(&telemetry));
-        platform::start_updates();
-        crate::retention::start();
-        crate::recover::start();
-        crate::hex::watch();
-        crate::parakeet::warm();
-        crate::speech_model::ensure();
+        if host {
+            install_global_hotkeys(&telemetry);
+            start_global_input_tap(Arc::clone(&telemetry));
+            platform::start_updates();
+            crate::retention::start();
+            crate::recover::start();
+            crate::hex::watch();
+            crate::parakeet::warm();
+            crate::speech_model::ensure();
+        } else {
+            scrawl_log("another Scrawl is running: this one leaves the shortcuts to it");
+        }
         let menu_rx = install_status_bar();
 
         // Onboarding opens on first launch, or for a permission that went away.
@@ -6347,6 +6425,28 @@ pub fn run_app(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_while_an_iphone_is_still_starting_does_not_end_the_capture() {
+        use crate::shortcut::{Action, Activity, Shortcut};
+        let press = |since_press_ms: u64, phone| {
+            let elapsed_ms = recording_age_ms(Duration::from_millis(since_press_ms), phone);
+            Shortcut::default().press(Activity::Recording { elapsed_ms })
+        };
+        // The second press 1.0 to 1.4 s after the first, before the phone's movie begins: it
+        // used to end a capture with nothing in it ("The iPhone recording did not finish").
+        assert_eq!(press(1_000, Some((false, 0))), Action::None);
+        assert_eq!(press(1_400, Some((false, 0))), Action::None);
+        assert_eq!(press(4_999, Some((false, 0))), Action::None);
+        // The movie has begun: a press right after is still a double press, a later one finishes.
+        assert_eq!(press(2_000, Some((true, 150))), Action::None);
+        assert_eq!(press(2_600, Some((true, 750))), Action::Finish);
+        // A phone that never begins can still be ended.
+        assert_eq!(press(5_000, Some((false, 0))), Action::Finish);
+        // The screen records from the press.
+        assert_eq!(press(399, None), Action::None);
+        assert_eq!(press(1_000, None), Action::Finish);
+    }
 
     #[test]
     fn following_the_front_window_at_the_start_switches_only_on_a_change() {

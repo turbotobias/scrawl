@@ -830,7 +830,10 @@ pub fn summary_markdown_with(
             crop.label, crop.full_frames
         ));
     }
-    if let Some(missing) = &bundle.transcript.missing
+    if bundle.automated {
+        // `scrawl record` opened no microphone: there are no words to look for.
+        out.push_str("Recorded without sound (`scrawl record`).\n");
+    } else if let Some(missing) = &bundle.transcript.missing
         && bundle.transcript.text.trim().is_empty()
     {
         out.push_str(&format!("No transcript: {}\n", missing.reason));
@@ -2117,6 +2120,7 @@ mod tests {
             cursor: Vec::new(),
             autocrop: None,
             destination: None,
+            automated: false,
         };
         let tl = timeline(&bundle).join("\n");
         assert!(tl.find("0:03 “").unwrap() < tl.find("0:04 · pressed").unwrap());
@@ -2139,6 +2143,13 @@ mod tests {
         let summary = summary_markdown(&silent, std::path::Path::new("/recordings/test"));
         assert!(summary.contains("No transcript: "));
         assert!(summary.contains("(en_US) was still downloading. The audio is saved"));
+
+        // `scrawl record` without a microphone: nothing is missing, and the summary says why
+        // there are no words.
+        silent.automated = true;
+        let summary = summary_markdown(&silent, std::path::Path::new("/recordings/test"));
+        assert!(summary.contains("Recorded without sound (`scrawl record`).\n"));
+        assert!(!summary.contains("No transcript"));
 
         // A phone bundle: device header, a flagged keyframe, and app events under the keyframe
         // that was on screen when they happened.

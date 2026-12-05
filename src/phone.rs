@@ -59,6 +59,8 @@ pub struct PhoneSession {
     listen: Option<crate::audio::AudioRecorder>,
     /// Whether `listen` records (it couldn't start).
     narrating: bool,
+    /// This phone is this session's until the mirror is gone (`live`).
+    hold: Option<crate::live::Live>,
 }
 
 /// What the Mac's inputs heard during an iPhone capture, starting `late_ms` after the movie's
@@ -148,7 +150,7 @@ impl PhoneSession {
         hidden: bool,
         telemetry: Option<Arc<SharedCaptureTelemetry>>,
     ) -> Result<Self> {
-        Self::spawn_mirror(None, hidden, device_id, telemetry)
+        Self::spawn_mirror(None, hidden, device_id, telemetry, true)
     }
 
     /// `telemetry` (when capturing through the app) receives the mirror's on-screen rect as the
@@ -158,7 +160,13 @@ impl PhoneSession {
         device_id: Option<&str>,
         telemetry: Option<Arc<SharedCaptureTelemetry>>,
     ) -> Result<Self> {
-        Self::spawn_mirror(Some(movie), false, device_id, telemetry)
+        Self::spawn_mirror(Some(movie), false, device_id, telemetry, true)
+    }
+
+    /// A recording without sound, for `scrawl record`: no microphone is opened, in the movie or
+    /// beside it.
+    pub fn start_silent(movie: &Path, device_id: Option<&str>) -> Result<Self> {
+        Self::spawn_mirror(Some(movie), false, device_id, None, false)
     }
 
     fn spawn_mirror(
@@ -166,7 +174,11 @@ impl PhoneSession {
         hidden: bool,
         device_id: Option<&str>,
         telemetry: Option<Arc<SharedCaptureTelemetry>>,
+        voice: bool,
     ) -> Result<Self> {
+        // One mirror per phone. The app's comes first: a `scrawl record` that has the phone is
+        // asked to stop, and `scrawl record` is refused while another recording has it.
+        let hold = crate::live::hold_iphone(device_id, telemetry.is_some())?;
         let session_epoch_ms = crate::now_epoch_ms();
         let recording = movie.map(|_| crate::retention::Recording::start());
         let mut command = Command::new(helper::path()?);
@@ -185,7 +197,7 @@ impl PhoneSession {
             command.arg("--device").arg(id);
         }
         // The movie's sound is the Mac's own microphone, never one another device can take.
-        match movie_microphone() {
+        match voice.then(movie_microphone).flatten() {
             Some((id, name)) => {
                 command.args(["--microphone", &id, "--microphone-name", &name]);
             }
@@ -314,9 +326,10 @@ impl PhoneSession {
             listen: None,
             narrating: false,
             busy: recording,
+            hold,
         })
         .map(|mut session| {
-            if session.busy.is_some() {
+            if session.busy.is_some() && voice {
                 (session.listen, session.narrating) = mac_microphones(movie.and_then(Path::parent));
             }
             session
@@ -368,6 +381,13 @@ impl PhoneSession {
         state.recording_epoch_ms.is_some() || state.finished.is_some()
     }
 
+    /// Whether the app wants this phone for the person's own recording (`live`).
+    pub fn asked_to_yield(&self) -> bool {
+        self.hold
+            .as_ref()
+            .is_some_and(crate::live::Live::asked_to_yield)
+    }
+
     /// Whether the helper process has finished, cancelled, or exited with an error.
     pub fn has_ended(&self) -> bool {
         let state = self.lock();
@@ -412,8 +432,11 @@ impl PhoneSession {
         self.stdin.take();
         let child = self.child.take();
         let reader = self.reader.take();
+        // The phone is free once the mirror is gone, not before.
+        let hold = self.hold.take();
         if child.is_some() || reader.is_some() {
             std::thread::spawn(move || {
+                let _hold = hold;
                 if let Some(mut child) = child {
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while Instant::now() < deadline {

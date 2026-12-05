@@ -842,6 +842,17 @@
       "docs": ["skills/scrawl/SKILL.md"]
     },
     {
+      "id": "cli-record",
+      "group": "cli",
+      "name": "scrawl record, beside other recordings",
+      "says": "Records the screen, a window or the cabled iPhone from the terminal for a set time or until Ctrl-C, beside the app's own recording and up to five others: each into its own bundle, without sound. scrawl live lists what is recording.",
+      "status": "main",
+      "platforms": ["mac"],
+      "added": "2026-12-05",
+      "note": "One process per build has ScreenCaptureKit (the app, else a scrawl recorder) and records for every scrawl record, because two processes of one binary end each other's videos. One recording has the microphone and one has the iPhone, the app's first. An install never restarts Scrawl while anything records, and a second app leaves the shortcuts to the first. Windows records in the process that was asked.",
+      "docs": ["docs/capture.md", "skills/scrawl/SKILL.md"]
+    },
+    {
       "id": "cli-zoom",
       "group": "cli",
       "name": "scrawl zoom",

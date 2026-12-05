@@ -1,6 +1,6 @@
 ---
 name: scrawl
-description: Read and dig into Scrawl screen captures, where someone recorded their screen while talking, clicking and drawing red marks on it. Use whenever a message contains a Scrawl capture (a line like `[scrawl 0:12 · App “Window” · /path/to/….scrawl]`, a `.scrawl` bundle path, or a contact-sheet.png from one), when the user says "look at my scrawl" or refers to something they just recorded or drew, or when you need the `scrawl` CLI to zoom into a moment, pull frames, send a capture to a session, or export one as video.
+description: Read and dig into Scrawl screen captures, where someone recorded their screen while talking, clicking and drawing red marks on it. Use whenever a message contains a Scrawl capture (a line like `[scrawl 0:12 · App “Window” · /path/to/….scrawl]`, a `.scrawl` bundle path, or a contact-sheet.png from one), when the user says "look at my scrawl" or refers to something they just recorded or drew, or when you need the `scrawl` CLI to zoom into a moment, pull frames, send a capture to a session, export one as video, or record the screen yourself for a video without disturbing what the person is recording.
 ---
 
 # Scrawl captures
@@ -79,3 +79,20 @@ scrawl export <bundle> [--out demo.mp4] [--zoom] [--crop auto|full|x,y,w,h] [--s
 - `export` writes one `.mp4` with the ink and clicks burned in and the audio in sync (default `~/Movies/Scrawl/<bundle>.mp4`). `--zoom` eases in toward the activity. `--no-ink`, `--no-clicks`, `--hevc` and `--fps` are also available.
 - Video and audio go to the Trash 7 days after a capture unless the person changed that in Settings. After that `zoom`, `frames` and `export` can't read the video, but `frames/`, the contact sheet and `scrawl.json` remain.
 - `scrawl <command> --help` lists every flag, and `scrawl skill` prints this guide as the installed version knows it.
+
+## Recording the screen yourself
+
+To film something for a video or a check, record with `scrawl record`. Scrawl itself records it (the running app, or a small recorder it starts when the app isn't running), beside whatever the person is recording and beside up to five other `scrawl record` runs, each into its own bundle. Never press their shortcut, start a second Scrawl or restart the app to get a recording: that ends or loses theirs.
+
+```sh
+scrawl record --window "Simulator" --duration 20 --out /path/to/take.scrawl
+scrawl record --duration 600 --out /path/to/take.scrawl &   # then `kill -INT $!` ends it, and the bundle is still built
+scrawl live                                                  # what is recording and building right now
+scrawl export /path/to/take.scrawl --out take.mp4
+```
+
+- Pass `--out` and use that path afterwards. `latest` is the newest capture of anyone, and several recordings may be running.
+- It records without sound, and the app's own "latest" and Home pass over it. Only one recording has the microphone, and that is the person's: leave `--mic` to them.
+- `--iphone` exits 75 while the phone is in use, and ends early when the person starts recording it. Exit 75 means busy, or a take cut short (stderr says which, and the bundle holds what was recorded): record again rather than working around it.
+- Several `scrawl record` runs at once are whole: Scrawl records them all in one process, because two processes of one Scrawl binary recording the screen end each other's videos without an error. Don't build a way around it.
+- `--window` takes part of a window title or app name, and fails when no window on screen matches (`scrawl windows` lists them). Without it the whole display under the pointer is recorded, with everything the person has on it: prefer a window.

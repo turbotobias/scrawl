@@ -851,6 +851,9 @@ pub fn screen_capture_usable(probe: bool) -> bool {
         }
         *at = Some(Instant::now());
     }
+    // The app, just started: a `scrawl recorder` may still have ScreenCaptureKit for a moment,
+    // and "not usable" here would relaunch Scrawl.
+    crate::recorder::ready(Duration::from_secs(3));
     let started = Instant::now();
     let result = screen_capture_probe();
     scrawl_log(format!(
@@ -872,6 +875,9 @@ pub fn screen_capture_usable(probe: bool) -> bool {
 /// `SCScreenshotManager`. Returns the image size. Asks for Screen Recording if it was never
 /// decided, so only call it once it's known to be granted (or from `scrawl sck-probe`).
 pub fn screen_capture_probe() -> Result<(u32, u32), String> {
+    if !crate::recorder::mine() {
+        return Err("another Scrawl process has ScreenCaptureKit".into());
+    }
     let content = SCShareableContent::get().map_err(|e| format!("SCShareableContent: {e:?}"))?;
     let display = content
         .displays()
@@ -1021,7 +1027,10 @@ pub fn discover_target(window_query: Option<&str>) -> TargetInfo {
 pub fn discover_target_at(window_query: Option<&str>, point: Option<[f64; 2]>) -> TargetInfo {
     let frontmost = frontmost_app_info();
     let screens = crate::screens::displays();
-    if let Ok(content) = SCShareableContent::get() {
+    // Only the recorder lists with ScreenCaptureKit (`recorder`): any other gets the display.
+    if crate::recorder::mine()
+        && let Ok(content) = SCShareableContent::get()
+    {
         let our_pid = std::process::id() as i32;
         if let Some(query) = window_query {
             let q = query.to_lowercase();
@@ -1107,6 +1116,24 @@ pub fn discover_target_at(window_query: Option<&str>, point: Option<[f64; 2]>) -
     }
 
     // No ScreenCaptureKit: the display under `point` from CoreGraphics.
+    display_target_at(&screens, point, frontmost)
+}
+
+/// The display under the pointer from CoreGraphics alone, for a process that leaves
+/// ScreenCaptureKit to the recorder (`crate::recorder`).
+pub fn display_target() -> TargetInfo {
+    display_target_at(
+        &crate::screens::displays(),
+        current_mouse_location().map(|p| [p.x, p.y]),
+        frontmost_app_info(),
+    )
+}
+
+fn display_target_at(
+    screens: &[crate::screens::Screen],
+    point: Option<[f64; 2]>,
+    frontmost: Option<(i32, String, Option<String>)>,
+) -> TargetInfo {
     let rects: Vec<[f64; 4]> = screens.iter().map(|s| s.frame).collect();
     let (display_id, frame) = screens.get(pick_display(&rects, point, None)).map_or_else(
         || {
@@ -1138,6 +1165,9 @@ fn display_of(screens: &[crate::screens::Screen], rect: [f64; 4]) -> (u32, f64) 
 
 /// Lists the on-screen normal (`window_layer == 0`) windows, front to back, for the Window picker.
 pub fn list_selectable_windows() -> Vec<TargetInfo> {
+    if !crate::recorder::mine() {
+        return Vec::new();
+    }
     let Ok(content) = SCShareableContent::get() else {
         return Vec::new();
     };
@@ -1323,6 +1353,7 @@ pub(super) fn run_sampler(sampler: Sampler) -> Option<PathBuf> {
                 .drop_since(prompts.clear_until_ms);
         }
         cur_excluded.extend(&prompts.ids);
+        cur_excluded.extend(&prompts.scrawl);
         if cur_excluded != last_excluded {
             last_excluded.clone_from(&cur_excluded);
             prompts.hidden = sck_lists_windows(&prompts.ids);
@@ -1547,6 +1578,10 @@ struct SystemPrompts {
     checked: Option<Instant>,
     /// The capture time of the last look that found nothing new.
     clear_until_ms: u64,
+    /// The running app, when this is `scrawl record` beside it, and its floating windows (the
+    /// capsule, the ink, the picker): they are part of the person's capture, never of this one.
+    app: Option<i32>,
+    scrawl: Vec<u32>,
 }
 
 impl SystemPrompts {
@@ -1558,6 +1593,8 @@ impl SystemPrompts {
             hidden: Vec::new(),
             checked: None,
             clear_until_ms: 0,
+            app: crate::live::other_app().and_then(|pid| i32::try_from(pid).ok()),
+            scrawl: Vec::new(),
         }
     }
 
@@ -1578,6 +1615,9 @@ impl SystemPrompts {
         }
         self.checked = Some(Instant::now());
         let raw = objc2::rc::autoreleasepool(|_| crate::windows::raw_windows());
+        if let Some(app) = self.app {
+            self.scrawl = crate::windows::overlays_of(&raw, app);
+        }
         let ids = crate::windows::system_prompts_over(&raw, frame);
         let appeared = ids.iter().any(|id| !self.ids.contains(id));
         if appeared {

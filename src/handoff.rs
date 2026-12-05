@@ -110,7 +110,8 @@ pub fn reveal_path(target: &Path) -> Result<()> {
 
 pub fn resolve_bundle_dir(path_or_id: &Path) -> Result<PathBuf> {
     if path_or_id == Path::new("latest") {
-        return newest_bundle(&default_captures_dir());
+        // In the app, the latest is the person's own, not what an automation recorded beside it.
+        return newest_bundle(&default_captures_dir(), crate::live::is_host());
     }
     let mut path = path_or_id.to_owned();
     if path.file_name().is_some_and(|name| name == "scrawl.json") {
@@ -145,28 +146,26 @@ pub fn resolve_bundle_dir(path_or_id: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn newest_bundle(captures: &Path) -> Result<PathBuf> {
+/// The newest capture that is built. One still recording or building, or whose recording failed,
+/// has no manifest and is not it. `mine` also passes over what `scrawl record` made without a
+/// microphone (`ScrawlBundle::automated`).
+fn newest_bundle(captures: &Path, mine: bool) -> Result<PathBuf> {
     let mut candidates = Vec::new();
     for entry in
         fs::read_dir(captures).with_context(|| format!("Could not read {}", captures.display()))?
     {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "scrawl") && path.is_dir() {
-            // Bundle creation time is stable even after later zoom-frame extraction.
-            let created = fs::read(path.join("scrawl.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<ScrawlBundle>(&bytes).ok())
-                .map(|bundle| bundle.created_at_ms)
-                .unwrap_or_else(|| {
-                    entry
-                        .metadata()
-                        .ok()
-                        .and_then(|m| m.created().or_else(|_| m.modified()).ok())
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |time| time.as_millis() as u64)
-                });
-            candidates.push((created, path));
+        let path = entry?.path();
+        if !path.extension().is_some_and(|ext| ext == "scrawl") {
+            continue;
+        }
+        // Bundle creation time is stable even after later zoom-frame extraction.
+        let bundle = fs::read(path.join("scrawl.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ScrawlBundle>(&bytes).ok());
+        if let Some(bundle) = bundle
+            && !(mine && bundle.automated)
+        {
+            candidates.push((bundle.created_at_ms, path));
         }
     }
     candidates.sort_unstable();
@@ -1799,11 +1798,34 @@ mod tests {
             plain_path(older.canonicalize().unwrap())
         );
         assert_eq!(
-            newest_bundle(&fixture.0).unwrap(),
+            newest_bundle(&fixture.0, false).unwrap(),
             plain_path(newer.canonicalize().unwrap())
         );
         assert!(resolve_bundle_dir(&fixture.0).is_err());
         assert!(resolve_bundle_dir(&fixture.0.join("missing.scrawl")).is_err());
+    }
+
+    #[test]
+    fn the_latest_capture_is_built_and_in_the_app_the_persons_own() {
+        let fixture = Fixture::new();
+        let mine = fixture.bundle("mine", 100);
+        let automated = fixture.bundle("automated", 200);
+        let manifest = automated.join("scrawl.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        json["automated"] = true.into();
+        fs::write(&manifest, json.to_string()).unwrap();
+        // Still recording, or a recording that failed: a folder with no manifest.
+        fs::create_dir_all(fixture.0.join("recording.scrawl")).unwrap();
+        let resolved = |path: &Path| plain_path(path.canonicalize().unwrap());
+        assert_eq!(newest_bundle(&fixture.0, false).unwrap(), resolved(&automated));
+        assert_eq!(newest_bundle(&fixture.0, true).unwrap(), resolved(&mine));
+        // The mark survives a load and a save.
+        let (_, loaded) = load_bundle(&automated).unwrap();
+        assert!(loaded.automated);
+        assert!(serde_json::to_string(&loaded).unwrap().contains("\"automated\":true"));
+        let (_, plain) = load_bundle(&mine).unwrap();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("automated"));
     }
 
     #[test]

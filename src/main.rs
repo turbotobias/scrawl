@@ -28,6 +28,7 @@ mod ingest_http;
 mod keyframes;
 #[cfg(target_os = "macos")]
 mod laser_overlay;
+mod live;
 mod live_audio;
 mod live_transcribe;
 mod mic;
@@ -41,6 +42,7 @@ mod phone;
 // Lowers the output volume while recording on macOS; elsewhere a no-op.
 #[cfg_attr(not(target_os = "macos"), path = "win/playback.rs")]
 mod playback;
+mod recorder;
 mod recover;
 mod render;
 mod retention;
@@ -384,23 +386,43 @@ enum Command {
         #[arg(long = "use", value_name = "TRACK")]
         pick: Option<String>,
     },
-    /// Record a live screen + microphone capture from the terminal for a fixed duration.
+    /// Record the screen, a window or the cabled iPhone from the terminal, for a fixed time or
+    /// until Ctrl-C (`kill -INT`). It runs beside the app's own recording and any number of
+    /// others, each into its own bundle, and without sound unless `--mic` asks for it.
     Record {
         /// Optional window title or app substring to target.
         #[arg(long)]
         window: Option<String>,
         /// Capture the cabled iPhone instead of the screen (live mirror window + native video).
+        /// Refused (exit 75) while another recording has the phone, and ended early when the app
+        /// wants it.
         #[arg(long, conflicts_with = "window")]
         iphone: bool,
         /// Recording duration in seconds (default: 5).
         #[arg(long, default_value_t = 5)]
         duration: u64,
+        /// Record the microphone too and transcribe it. Only one recording has sound: this one
+        /// goes without when another has the microphone, and ends early when the app starts one.
+        #[arg(long)]
+        mic: bool,
         /// Optional note to attach to the bundle.
         #[arg(long)]
         note: Option<String>,
         /// Output `.scrawl` bundle directory.
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Records for every `scrawl record` of this build while the app isn't running. The first
+    /// `scrawl record` starts it, and it leaves once it has nothing to record (`recorder`).
+    #[command(hide = true)]
+    Recorder,
+    /// List the recordings that are live right now, the app's own and every `scrawl record`:
+    /// who, with or without sound, for how long and into which bundle. Prints nothing when none
+    /// is.
+    Live {
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Build a bundle from a ScrawlKit in-app recording (`.mp4` + timeline `.json`).
     Import {
@@ -1507,6 +1529,7 @@ pub fn build_bundle_from_parts(
         cursor: extras.activity.cursor,
         autocrop,
         destination: None,
+        automated: false,
     };
     let summary = summary_markdown(&bundle, bundle_dir);
 
@@ -1849,6 +1872,236 @@ pub fn generate_demo_bundle_with(
     )
 }
 
+/// Exit status for "busy right now, try again": the iPhone is another recording's, or Scrawl is
+/// already running.
+const EX_TEMPFAIL: i32 = recorder::BUSY;
+
+/// ScreenCaptureKit belongs to one process per build (`recorder`): anything else that used it
+/// from here while that process runs would end its videos, so it is refused.
+fn refuse_beside_the_recorder(what: &str) {
+    if !recorder::mine() {
+        eprintln!(
+            "{what} uses ScreenCaptureKit, which another Scrawl process has (the app, or a `scrawl recorder`): a second one would end its videos. Try again when that one is gone."
+        );
+        std::process::exit(EX_TEMPFAIL);
+    }
+}
+
+/// `scrawl record` says what it is about to record (`live`). `--mic` is dropped when another
+/// recording has the microphone: only one has sound, and the person's own comes first. Returns
+/// its place among the live recordings and whether it records the microphone.
+fn record_claim(bundle_dir: &Path, mic: bool) -> (Option<live::Live>, bool) {
+    stop_signal::install();
+    let mut live = live::begin(live::Claim {
+        bundle: Some(bundle_dir.to_owned()),
+        voice: mic,
+        ..live::Claim::default()
+    });
+    let taken = live
+        .as_ref()
+        .filter(|_| mic)
+        .and_then(|live| live.behind(|claim| claim.voice));
+    if let Some(holder) = &taken {
+        eprintln!(
+            "Recording without sound: {} has the microphone.",
+            holder.who()
+        );
+        if let Some(live) = live.as_mut() {
+            live.set(|claim| claim.voice = false);
+        }
+    }
+    (live, mic && taken.is_none())
+}
+
+fn announce_recording(what: &str, bundle_dir: &Path, seconds: u64, mic: bool) {
+    eprintln!(
+        "Recording {what} {} into {} (pid {}): {} s, or until Ctrl-C.",
+        if mic {
+            "with the microphone"
+        } else {
+            "without sound"
+        },
+        bundle_dir.display(),
+        std::process::id(),
+        seconds.max(1)
+    );
+}
+
+/// A capture `scrawl record` made without a microphone is an automation's take: the app's own
+/// "latest" passes over it (`handoff::resolve_bundle_dir`).
+fn mark_automated(dir: &Path, bundle: &mut ScrawlBundle) -> Result<String> {
+    bundle.automated = true;
+    // No microphone was opened, so no transcript is missing: the summary says it has no sound.
+    bundle.transcript.missing = None;
+    let summary = summary_markdown(bundle, dir);
+    std::fs::write(dir.join("scrawl.json"), serde_json::to_vec_pretty(bundle)?)?;
+    std::fs::write(dir.join("summary.md"), summary.as_bytes())?;
+    Ok(summary)
+}
+
+/// Records the screen or a window in this process, for `scrawl record`: its own, or one that
+/// asked this process as the recorder (`recorder`, the app or `scrawl recorder`). It ends when
+/// its time is up, when `stop` says so, or when the person's recording wants the microphone it
+/// has. `started` hears what is recorded as it begins.
+pub fn record_screen(
+    request: &recorder::Request,
+    stop: &dyn Fn() -> Option<recorder::Stop>,
+    started: &dyn Fn(recorder::Started),
+) -> std::result::Result<recorder::Recorded, recorder::Failure> {
+    let target = discover_target(request.window.as_deref());
+    // A name no window answers to would record the whole screen in its place.
+    if let Some(name) = &request.window
+        && target.mode != CaptureMode::Window
+    {
+        return Err(recorder::Failure {
+            message: format!(
+                "No window on screen matches “{name}” (`scrawl windows` lists them)."
+            ),
+            code: 1,
+        });
+    }
+    Ok(record_target(request, target, stop, started)?)
+}
+
+fn record_target(
+    request: &recorder::Request,
+    target: TargetInfo,
+    stop: &dyn Fn() -> Option<recorder::Stop>,
+    started: &dyn Fn(recorder::Started),
+) -> Result<recorder::Recorded> {
+    let bundle_dir = &request.out;
+    std::fs::create_dir_all(bundle_dir)
+        .with_context(|| format!("Could not create {}", bundle_dir.display()))?;
+    // One recording has the microphone. The app records none for others (its own recording is
+    // the one with sound), and a recorder gives it to whoever asked first.
+    let mut silent_because = (request.mic && live::is_host())
+        .then(|| "Scrawl is running, and only its own recording has sound".to_owned());
+    let mut mic = request.mic && silent_because.is_none();
+    let mut live = live::begin(live::Claim {
+        bundle: Some(bundle_dir.clone()),
+        voice: mic,
+        for_pid: Some(request.pid).filter(|pid| *pid != std::process::id()),
+        ..live::Claim::default()
+    });
+    if mic
+        && let Some(holder) = live
+            .as_ref()
+            .and_then(|live| live.behind(|claim| claim.voice))
+    {
+        mic = false;
+        silent_because = Some(format!("{} has the microphone", holder.who()));
+        if let Some(live) = live.as_mut() {
+            live.set(|claim| claim.voice = false);
+        }
+    }
+    let playback = mic.then(playback::Guard::start).flatten();
+    let audio = mic
+        .then(|| AudioRecorder::start_in(bundle_dir).ok())
+        .flatten();
+    let session = ScreenCaptureSession::start(
+        target.clone(),
+        Some(bundle_dir.join("recording.mp4")),
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+    );
+    let started_at = std::time::Instant::now();
+    let window_log = (target.mode == CaptureMode::Display).then(|| {
+        windows::WindowLogger::start(target.frame, started_at, std::sync::Arc::default())
+    });
+    let pointer = studio::recording_for_studio()
+        .then(|| studio::record::Recorder::start(target.frame, started_at))
+        .flatten();
+    started(recorder::Started {
+        what: match (target.mode, &target.app) {
+            (CaptureMode::Window, Some(app)) => format!("{app}’s window"),
+            (CaptureMode::Window, None) => "a window".to_owned(),
+            _ => "the screen".to_owned(),
+        },
+        mic,
+        silent_because,
+    });
+    let asked = || live.as_ref().is_some_and(live::Live::asked_to_yield);
+    let seconds = request.seconds.max(1);
+    // Why it ends before its time, unless `scrawl record` ended it itself.
+    let mut cut_short = None;
+    while started_at.elapsed() < Duration::from_secs(seconds) {
+        match stop() {
+            Some(recorder::Stop::Asked) => break,
+            Some(recorder::Stop::Leaving) => {
+                cut_short = Some("Scrawl started, and records from now on");
+                break;
+            }
+            None => {}
+        }
+        if asked() {
+            cut_short = Some("Scrawl's own recording took the microphone");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let cut_short = cut_short.map(|why| {
+        format!(
+            "Ended after {:.0} s of {seconds}: {why}.",
+            started_at.elapsed().as_secs_f64()
+        )
+    });
+    drop(playback);
+    let recording = session.stop();
+    if let Some(pointer) = pointer {
+        pointer.finish(bundle_dir);
+    }
+    let activity = window_log
+        .map(windows::WindowLogger::stop)
+        .unwrap_or_default();
+    let recorded_audio = audio.and_then(|a| a.stop().ok());
+    if let Some(live) = live.as_mut() {
+        live.building();
+    }
+    let (dir, mut bundle, mut summary) = finalize_capture_bundle(
+        bundle_dir,
+        target,
+        recording,
+        Vec::new(),
+        Vec::new(),
+        recorded_audio,
+        request.note.clone(),
+        activity,
+    )?;
+    if !mic {
+        summary = mark_automated(&dir, &mut bundle)?;
+    }
+    Ok(recorder::Recorded { summary, cut_short })
+}
+
+/// Ctrl-C, `kill` or a closed terminal ends `scrawl record` early and still builds what it
+/// recorded. A second one ends it there and then.
+mod stop_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+
+    pub fn requested() -> bool {
+        STOP.load(Ordering::Acquire)
+    }
+
+    #[cfg(unix)]
+    pub fn install() {
+        extern "C" fn stop(_: libc::c_int) {
+            if STOP.swap(true, Ordering::AcqRel) {
+                unsafe { libc::_exit(130) }
+            }
+        }
+        let handler = stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            unsafe {
+                libc::signal(signal, handler);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn install() {}
+}
+
 fn main() -> Result<()> {
     if std::env::var_os("SCRAWL_BENCH_START").is_some() {
         ui::run_start_benchmark();
@@ -1879,7 +2132,48 @@ fn main() -> Result<()> {
                 win::shell::release_own_console();
                 win::shell::wait_for_relauncher();
             }
+            // One Scrawl owns the shortcuts and the menu bar. A restart overlaps for a moment.
+            if !live::host(Duration::from_secs(5)) {
+                let pid = live::host_pid().map_or_else(String::new, |pid| format!(" (pid {pid})"));
+                eprintln!(
+                    "Scrawl is already running{pid}: its shortcut records. For a recording beside it, use `scrawl record`."
+                );
+                std::process::exit(EX_TEMPFAIL);
+            }
             ui::run_app(None, record, iphone, None);
+            Ok(())
+        }
+        Command::Recorder => {
+            // Its own session: a Ctrl-C or a closed terminal ends the `scrawl record` that
+            // started it, not the recordings it holds for others.
+            #[cfg(unix)]
+            unsafe {
+                libc::setsid();
+            }
+            recorder::serve_until_idle(std::sync::Arc::new(record_screen));
+            Ok(())
+        }
+        Command::Live { json } => {
+            let recordings = live::all();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&recordings)?);
+                return Ok(());
+            }
+            let now = now_epoch_ms();
+            for entry in &recordings {
+                // An iPhone recording also holds its phone: one line says it.
+                let recording = |other: &live::Entry| {
+                    other.claim.pid == entry.claim.pid
+                        && other.claim.for_pid == entry.claim.for_pid
+                        && other.claim.bundle.is_some()
+                };
+                if entry.claim.bundle.is_some() || !recordings.iter().any(recording) {
+                    println!("{}", entry.describe(now));
+                }
+            }
+            if recordings.is_empty() {
+                eprintln!("Nothing is recording.");
+            }
             Ok(())
         }
         Command::Audio { bundle, pick } => {
@@ -1916,9 +2210,16 @@ fn main() -> Result<()> {
             window,
             iphone: true,
             duration,
+            mic,
             note,
             out,
         } => {
+            // The person's recording, or another `scrawl record`, has the phone: say so before
+            // anything of this one exists.
+            if let Some(holder) = live::iphone_holder() {
+                eprintln!("{}", live::Busy(holder));
+                std::process::exit(EX_TEMPFAIL);
+            }
             let bundle_dir = out.unwrap_or_else(|| {
                 handoff::default_captures_dir().join(format!("{}.scrawl", make_bundle_id()))
             });
@@ -1928,28 +2229,74 @@ fn main() -> Result<()> {
                     .ok()
                     .and_then(|mut d| d.drain(..).next().map(|p| p.id))
             });
-            let playback = playback::Guard::start();
-            let session = phone::PhoneSession::start(
-                &bundle_dir.join("recording.mov"),
-                dev_id.as_deref(),
-                None,
-            )?;
+            let (mut live, mic) = record_claim(&bundle_dir, mic);
+            let movie = bundle_dir.join("recording.mov");
+            let started_session = if mic {
+                phone::PhoneSession::start(&movie, dev_id.as_deref(), None)
+            } else {
+                phone::PhoneSession::start_silent(&movie, dev_id.as_deref())
+            };
+            let session = match started_session {
+                Ok(session) => session,
+                Err(error) => {
+                    // Nothing was recorded: leave no empty bundle behind.
+                    let _ = std::fs::remove_dir(&bundle_dir);
+                    if error.downcast_ref::<live::Busy>().is_some() {
+                        drop(live);
+                        eprintln!("{error}");
+                        std::process::exit(EX_TEMPFAIL);
+                    }
+                    return Err(error);
+                }
+            };
+            let playback = mic.then(playback::Guard::start).flatten();
+            let asked = || {
+                session.asked_to_yield() || live.as_ref().is_some_and(live::Live::asked_to_yield)
+            };
             let started = std::time::Instant::now();
             while !session.has_recording()
                 && !session.has_ended()
                 && started.elapsed() < Duration::from_secs(15)
+                && !stop_signal::requested()
+                && !asked()
             {
                 std::thread::sleep(Duration::from_millis(50));
             }
+            if !session.has_recording() && (asked() || stop_signal::requested()) {
+                let why = if asked() {
+                    "Scrawl took the iPhone for its own recording"
+                } else {
+                    "stopped"
+                };
+                drop(session);
+                drop(live);
+                let _ = std::fs::remove_dir(&bundle_dir);
+                eprintln!("Nothing recorded: {why} before the iPhone began.");
+                std::process::exit(EX_TEMPFAIL);
+            }
+            announce_recording("the iPhone", &bundle_dir, duration, mic);
             let record_started = std::time::Instant::now();
             let target_dur = Duration::from_secs(duration.max(1));
-            while !session.has_ended() && record_started.elapsed() < target_dur {
+            while !session.has_ended()
+                && record_started.elapsed() < target_dur
+                && !stop_signal::requested()
+                && !asked()
+            {
                 std::thread::sleep(Duration::from_millis(50));
+            }
+            if asked() {
+                eprintln!("Ending early: Scrawl wants the iPhone for its own recording.");
             }
             drop(playback);
             let recording = session.stop()?;
-            let (_dir, _bundle, summary) =
+            if let Some(live) = live.as_mut() {
+                live.building();
+            }
+            let (dir, mut bundle, mut summary) =
                 phone::finalize_live_capture(&bundle_dir, recording, Vec::new(), Vec::new(), note)?;
+            if !mic {
+                summary = mark_automated(&dir, &mut bundle)?;
+            }
             print!("{summary}");
             Ok(())
         }
@@ -1957,50 +2304,54 @@ fn main() -> Result<()> {
             window,
             iphone: false,
             duration,
+            mic,
             note,
             out,
         } => {
-            let target = discover_target(window.as_deref());
-            let bundle_dir = out.unwrap_or_else(|| {
+            stop_signal::install();
+            let out = out.unwrap_or_else(|| {
                 handoff::default_captures_dir().join(format!("{}.scrawl", make_bundle_id()))
             });
-            std::fs::create_dir_all(&bundle_dir)?;
-            let video_path = bundle_dir.join("recording.mp4");
-            let playback = playback::Guard::start();
-            let audio = AudioRecorder::start_in(&bundle_dir).ok();
-            let session = ScreenCaptureSession::start(
-                target.clone(),
-                Some(video_path),
-                std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            );
-            let started_at = std::time::Instant::now();
-            let window_log = (target.mode == CaptureMode::Display).then(|| {
-                windows::WindowLogger::start(target.frame, started_at, std::sync::Arc::default())
-            });
-            let pointer = studio::recording_for_studio()
-                .then(|| studio::record::Recorder::start(target.frame, started_at))
-                .flatten();
-            std::thread::sleep(Duration::from_secs(duration.max(1)));
-            drop(playback);
-            let recording = session.stop();
-            if let Some(pointer) = pointer {
-                pointer.finish(&bundle_dir);
-            }
-            let activity = window_log
-                .map(windows::WindowLogger::stop)
-                .unwrap_or_default();
-            let recorded_audio = audio.and_then(|a| a.stop().ok());
-            let (_dir, _bundle, summary) = finalize_capture_bundle(
-                &bundle_dir,
-                target,
-                recording,
-                Vec::new(),
-                Vec::new(),
-                recorded_audio,
+            let request = recorder::Request {
+                window,
+                seconds: duration,
+                mic,
                 note,
-                activity,
-            )?;
-            print!("{summary}");
+                out: std::path::absolute(&out).unwrap_or(out),
+                pid: std::process::id(),
+            };
+            let announce = |started: &recorder::Started| {
+                if let Some(why) = &started.silent_because {
+                    eprintln!("Recording without sound: {why}.");
+                }
+                announce_recording(&started.what, &request.out, request.seconds, started.mic);
+            };
+            // One process per build has ScreenCaptureKit (`recorder`): the app if it runs, else
+            // a `scrawl recorder`. This one asks it, waits and prints.
+            let recorded = match recorder::ask(&request, &stop_signal::requested, &announce) {
+                recorder::Asked::Done(recorded) => Ok(recorded),
+                recorder::Asked::Failed(failure) => Err(failure),
+                // No recorder could be started: this process is the one, while it lasts.
+                recorder::Asked::Yourself(_role) => record_screen(
+                    &request,
+                    &|| stop_signal::requested().then_some(recorder::Stop::Asked),
+                    &|started| announce(&started),
+                ),
+            };
+            match recorded {
+                Ok(recorded) => {
+                    print!("{}", recorded.summary);
+                    // A take cut short behind its back is one to make again.
+                    if let Some(why) = recorded.cut_short {
+                        eprintln!("{why} {} holds what was recorded.", request.out.display());
+                        std::process::exit(EX_TEMPFAIL);
+                    }
+                }
+                Err(failure) => {
+                    eprintln!("{}", failure.message);
+                    std::process::exit(failure.code);
+                }
+            }
             Ok(())
         }
         Command::Import {
@@ -2262,6 +2613,11 @@ fn main() -> Result<()> {
             bundle: Some(bundle),
             ..
         } => {
+            ensure!(
+                !live::holds(&bundle),
+                "{} is still being recorded or built (`scrawl live`)",
+                bundle.display()
+            );
             print!("{}", recover::rebuild(&bundle, &recover::Media::SYSTEM)?);
             Ok(())
         }
@@ -2371,6 +2727,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::SckProbe { watch } => {
+            refuse_beside_the_recorder("A ScreenCaptureKit probe");
             let end =
                 std::time::Instant::now() + std::time::Duration::from_secs(watch.unwrap_or(0));
             loop {
@@ -2660,7 +3017,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Windows { repeat } => {
-            let target = discover_target(None);
+            // From CoreGraphics alone: ScreenCaptureKit is the recorder's (`recorder`).
+            let target = capture::display_target();
             let dock = windows::dock_rect(target.frame);
             let mut cache = std::collections::HashMap::new();
             let started = std::time::Instant::now();
@@ -2731,6 +3089,9 @@ fn main() -> Result<()> {
                     .ok()
                     .map(|(dir, loaded, _)| (dir, loaded))
             });
+            // A review window beside the app, never in its place: the shortcuts and the
+            // recording stay the app's, and the app can still start while this is open.
+            live::guest();
             ui::run_app(initial, false, false, capture_screenshot);
             Ok(())
         }

@@ -896,6 +896,7 @@ mod tests {
             cursor: Vec::new(),
             autocrop: None,
             destination: None,
+            automated: false,
         }
     }
 

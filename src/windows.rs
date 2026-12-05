@@ -228,6 +228,19 @@ pub fn system_prompts_over(raw: &[RawWindow], frame: TargetFrame) -> Vec<u32> {
     ids
 }
 
+/// A process's floating windows, by window id, sorted. For `scrawl record` beside the app: the
+/// app's capsule, ink and picker belong to the person's capture, not to this one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn overlays_of(raw: &[RawWindow], pid: i32) -> Vec<u32> {
+    let mut ids: Vec<u32> = raw
+        .iter()
+        .filter(|w| w.pid == pid && w.layer > 0)
+        .map(|w| w.id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// A macOS question is in view: a system prompt, or an alert in System Settings (a second
 /// window of its own, like the "Quit & Reopen" that follows a Screen Recording grant) while
 /// System Settings is in front. One left behind another window isn't asking anyone.
@@ -895,6 +908,23 @@ mod tests {
             regular: true,
         });
         assert!(hidden.iter().all(|w| w.id != 3));
+    }
+
+    #[test]
+    fn the_apps_floating_windows_are_left_out_of_a_recording_beside_it() {
+        let window = |id, pid, layer| RawWindow {
+            id,
+            pid,
+            owner: "Scrawl".into(),
+            title: String::new(),
+            bounds: [0.0, 0.0, 100.0, 40.0],
+            layer,
+            alpha: 1.0,
+        };
+        // The app's capsule and ink float; its Settings window is a window like any other.
+        let raw = [window(9, 40, 25), window(3, 40, 1000), window(4, 40, 0), window(5, 41, 25)];
+        assert_eq!(overlays_of(&raw, 40), vec![3, 9]);
+        assert!(overlays_of(&raw, 42).is_empty());
     }
 
     #[test]

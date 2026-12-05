@@ -351,6 +351,11 @@ pub fn discover_target(window_query: Option<&str>) -> TargetInfo {
     discover_target_at(window_query, win::cursor_position().map(|(x, y)| [x, y]))
 }
 
+/// The display under the pointer (macOS has a way to it that leaves ScreenCaptureKit alone).
+pub fn display_target() -> TargetInfo {
+    discover_target(None)
+}
+
 /// Like `discover_target`, recording the display under `point` (see `pick_display`).
 pub fn discover_target_at(window_query: Option<&str>, point: Option<[f64; 2]>) -> TargetInfo {
     let frontmost = frontmost_app_info();

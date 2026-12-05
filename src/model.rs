@@ -107,6 +107,10 @@ pub struct ScrawlBundle {
     /// recovers to the same place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<Destination>,
+    /// Recorded by `scrawl record` without a microphone: an automation's take, not something the
+    /// person said. The app's own "latest" (⌥⇧V, the menu) and Home's cards pass over it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

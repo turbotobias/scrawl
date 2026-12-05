@@ -16,8 +16,33 @@ SPARKLE_PUBLIC_KEY="mIek27lttJe8cIBqVZFhh6reRKjpTx1h9ZY9OKWPtuM="
 
 # Never replace or restart Scrawl in the middle of a capture: the narration lives in memory until
 # the recording stops, so a restart loses it (and copying over a running binary can crash it).
-# A capture is recording while its bundle has no scrawl.json and its video changed in the last
-# 20 s. SCRAWL_INSTALL_ANYWAY=1 skips the check.
+# Every Scrawl lists what it records and builds (`scrawl live`): the app's own capture, an iPhone
+# it is showing, and each `scrawl record` another session runs. An app from before that list is
+# caught by its video: a bundle with no scrawl.json whose video changed in the last 20 s.
+# Checked now, again once the build is done (it takes minutes, and a recording can start in
+# them) and once more before the restart. SCRAWL_INSTALL_ANYWAY=1 skips the checks.
+live_recordings() {
+  local bin listed
+  for bin in "${REPO_DIR}/target/debug/scrawl" "${MACOS_DIR}/scrawl"; do
+    [[ -x "${bin}" ]] || continue
+    # A binary from before `scrawl live` fails here: ask the next.
+    if listed="$("${bin}" live 2>/dev/null)"; then
+      printf '%s' "${listed}"
+      return 0
+    fi
+  done
+}
+refuse_while_recording() {
+  [[ -z "${SCRAWL_INSTALL_ANYWAY:-}" && -z "${SCRAWL_NO_LAUNCH:-}" ]] || return 0
+  local busy
+  busy="$(live_recordings)"
+  if [[ -z "${busy}" ]]; then
+    busy="$(recording_bundle)" || return 0
+  fi
+  echo "Scrawl is recording; ${1}. Run this again once it's done." >&2
+  echo "${busy}" >&2
+  exit 75
+}
 recording_bundle() {
   local captures="${SCRAWL_CAPTURES_DIR:-}"
   if [[ -z "${captures}" && -f "${HOME}/.config/scrawl/config.json" ]]; then
@@ -34,10 +59,7 @@ recording_bundle() {
   done < <(find "${captures}" -maxdepth 2 \( -name recording.mp4 -o -name recording.mov \) -mtime -20s 2>/dev/null)
   return 1
 }
-if [[ -z "${SCRAWL_INSTALL_ANYWAY:-}" && -z "${SCRAWL_NO_LAUNCH:-}" ]] && busy="$(recording_bundle)"; then
-  echo "Scrawl is recording (${busy}); not installing over it. Run this again once it's done." >&2
-  exit 75
-fi
+refuse_while_recording "not installing over it"
 
 cd "${REPO_DIR}"
 chmod +x "${REPO_DIR}/scripts/setup-sparkle.sh" "${REPO_DIR}/scripts/release-app.sh" 2>/dev/null || true
@@ -51,6 +73,8 @@ if codesign -d --extract-certificates="${CERTS}/cert" "${APP_DIR}" 2>/dev/null &
   PREV_ID="$(shasum -a 1 "${CERTS}/cert0" | awk '{ print toupper($1) }')"
 fi
 rm -rf "${CERTS}"
+
+refuse_while_recording "built, not installed over it"
 
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}" "${FRAMEWORKS_DIR}" "${HOME}/bin"
 
@@ -163,9 +187,13 @@ fi
 
 ln -sf "${MACOS_DIR}/scrawl" "${HOME}/bin/scrawl"
 
+# The app itself (started bare, or as `scrawl app …`), installed or run from a checkout: never a
+# `scrawl record` or `scrawl export` another session runs from the same binary, nor its helpers.
+APP_PROCESS='(Scrawl\.app/Contents/MacOS|target/debug)/scrawl( app( .*)?)?$'
+
 scrawl_running() {
   local status=0
-  pgrep -f "Scrawl.app/Contents/MacOS/scrawl" >/dev/null || status=$?
+  pgrep -f "${APP_PROCESS}" >/dev/null || status=$?
   case "${status}" in
     0) return 0 ;;
     1) return 1 ;;
@@ -173,17 +201,25 @@ scrawl_running() {
   esac
 }
 
-pkill -f "Scrawl.app/Contents/MacOS/scrawl" 2>/dev/null || true
-pkill -f "target/debug/scrawl" 2>/dev/null || true
+refuse_while_recording "installed, not restarted"
+
+# The app and the helpers it started (its Settings window, its microphones).
+for pid in $(pgrep -f "${APP_PROCESS}" || true); do
+  helpers="$(pgrep -P "${pid}" || true)"
+  kill "${pid}" 2>/dev/null || true
+  for helper in ${helpers}; do
+    kill "${helper}" 2>/dev/null || true
+  done
+done
 for _ in {1..40}; do
   scrawl_running || break
   sleep 0.05
 done
 if scrawl_running; then
-  pgrep -fl "Scrawl.app/Contents/MacOS/scrawl" >&2 || true
+  pgrep -fl "${APP_PROCESS}" >&2 || true
   echo "the old Scrawl is still running; quit it and run this again" >&2
   exit 1
 fi
 open -a "${APP_DIR}" || (sleep 0.3 && open -n -a "${APP_DIR}")
 sleep 0.3
-pgrep -fl "Scrawl.app/Contents/MacOS/scrawl"
+pgrep -fl "${APP_PROCESS}"

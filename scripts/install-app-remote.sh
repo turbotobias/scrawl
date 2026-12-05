@@ -53,25 +53,40 @@ if ! grep -q "STAGE-EXIT=0" "${LOG}" 2>/dev/null; then
 fi
 
 APP="${HOME}/Applications/Scrawl.app"
+# Never over a capture: the new build lists what every Scrawl on this Mac records and builds.
+busy="$("${STAGE}/Contents/MacOS/scrawl" live 2>/dev/null || true)"
+if [[ -n "${busy}" ]]; then
+  echo "Scrawl is recording; built, not installed over it. Run this again once it's done." >&2
+  echo "${busy}" >&2
+  exit 75
+fi
 mkdir -p "${APP}"
 /usr/bin/ditto "${STAGE}" "${APP}"
 codesign --verify --deep --strict "${APP}"
 codesign -dvv "${APP}" 2>&1 | grep -E "^Authority=Developer ID Application" || echo "warning: not Developer ID signed" >&2
 ln -sf "${APP}/Contents/MacOS/scrawl" "${HOME}/bin/scrawl"
-pkill -f "Scrawl.app/Contents/MacOS/scrawl" 2>/dev/null || true
+# The app itself and the helpers it started, never a `scrawl record` run from the same binary.
+APP_PROCESS='Scrawl\.app/Contents/MacOS/scrawl( app( .*)?)?$'
+for pid in $(pgrep -f "${APP_PROCESS}" || true); do
+  helpers="$(pgrep -P "${pid}" || true)"
+  kill "${pid}" 2>/dev/null || true
+  for helper in ${helpers}; do
+    kill "${helper}" 2>/dev/null || true
+  done
+done
 for _ in $(seq 1 40); do
   status=0
-  pgrep -f "Scrawl.app/Contents/MacOS/scrawl" >/dev/null || status=$?
+  pgrep -f "${APP_PROCESS}" >/dev/null || status=$?
   [[ "${status}" == 0 ]] || break
   sleep 0.05
 done
 if [[ "${status}" != 1 ]]; then
-  pgrep -fl "Scrawl.app/Contents/MacOS/scrawl" >&2 || true
+  pgrep -fl "${APP_PROCESS}" >&2 || true
   echo "the old Scrawl is still running (pgrep exit ${status}); quit it and run this again" >&2
   exit 1
 fi
 open -a "${APP}"
 sleep 2
-pgrep -fl "Scrawl.app/Contents/MacOS/scrawl"
+pgrep -fl "${APP_PROCESS}"
 rm -rf "${STAGE}" "${JOB}" "${PLIST}"
 REMOTE

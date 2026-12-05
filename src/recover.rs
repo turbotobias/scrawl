@@ -147,6 +147,12 @@ fn untouched_for(path: &Path, now: SystemTime, age: Duration) -> bool {
 
 /// Bundles in `captures` whose build never finished and hasn't been retried.
 pub fn pending(captures: &Path, now: SystemTime) -> Vec<PathBuf> {
+    pending_unless(captures, now, crate::live::holds)
+}
+
+/// `live` is the bundles a running process still records or builds (`crate::live`): theirs are
+/// not unfinished, however long their files have sat (a still screen, a long transcription).
+fn pending_unless(captures: &Path, now: SystemTime, live: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(captures) else {
         return Vec::new();
     };
@@ -170,6 +176,7 @@ pub fn pending(captures: &Path, now: SystemTime) -> Vec<PathBuf> {
                 } else {
                     untouched_for(&dir.join(UNFINISHED), now, SETTLE)
                 }
+                && !live(dir)
         })
         .collect();
     dirs.sort();
@@ -534,8 +541,14 @@ mod tests {
             vec![journaled.clone()]
         );
         let later = now + ORPHAN_SETTLE + Duration::from_secs(1);
-        assert_eq!(pending(&captures, later), vec![lost.clone(), journaled]);
+        assert_eq!(
+            pending(&captures, later),
+            vec![lost.clone(), journaled.clone()]
+        );
         assert!(owed(&lost) && !owed(&live) && !owed(&built) && !owed(&tried) && !owed(&phone));
+        // One another process still records or builds is left to it, however long it has sat.
+        let held = |dir: &Path| dir == lost;
+        assert_eq!(pending_unless(&captures, later, held), vec![journaled]);
     }
 
     #[test]

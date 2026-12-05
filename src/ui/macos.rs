@@ -1169,6 +1169,10 @@ pub(super) fn capture_own_window_screenshot(
             return Ok(());
         }
     }
+    anyhow::ensure!(
+        crate::recorder::mine(),
+        "another Scrawl process has ScreenCaptureKit, and a screenshot through it would end that one's videos"
+    );
     let pid = std::process::id() as i32;
     let content = SCShareableContent::get()
         .map_err(|e| anyhow::anyhow!("ScreenCaptureKit unavailable: {e}"))?;
