@@ -322,6 +322,9 @@ pub(super) fn keep_alive(cx: &mut App) {
 }
 
 /// Opens a window Scrawl's way on this platform.
+/// Windows: the review window opens where GPUI puts it, without the keys.
+pub(super) fn put_review_window_behind_front() {}
+
 pub(super) fn decorate_app_window(window: &mut Window) {
     set_app_icon(window);
 }

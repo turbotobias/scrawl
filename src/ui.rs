@@ -6073,6 +6073,11 @@ fn open_review_window(coord_entity: &Entity<ScrawlCoordinator>, cx: &mut App) {
     }
     let bounds = Bounds::centered(None, size(px(1120.0), px(740.0)), cx);
     let coord_clone = coord_entity.clone();
+    // `scrawl preview` from an agent's shell: behind the window in front, without the keys.
+    // Windows opened later from its menu are the person's, in front.
+    static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let behind = crate::helper::windows_behind()
+        && !OPENED.swap(true, std::sync::atomic::Ordering::AcqRel);
     let _ = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -6083,7 +6088,7 @@ fn open_review_window(coord_entity: &Entity<ScrawlCoordinator>, cx: &mut App) {
                 traffic_light_position: Some(point(px(16.0), px(16.0))),
             }),
             app_id: Some("dev.kitlangton.scrawl".into()),
-            focus: true,
+            focus: !behind,
             show: true,
             kind: WindowKind::Normal,
             is_resizable: true,
@@ -6100,7 +6105,11 @@ fn open_review_window(coord_entity: &Entity<ScrawlCoordinator>, cx: &mut App) {
             })
         },
     );
-    platform::take_keys(cx);
+    if behind {
+        platform::put_review_window_behind_front();
+    } else {
+        platform::take_keys(cx);
+    }
 }
 
 pub(crate) fn start_metric(name: &str, started: Instant) {
@@ -6211,8 +6220,10 @@ pub fn run_app(
         }
         let menu_rx = install_status_bar();
 
-        // Onboarding opens on first launch, or for a permission that went away.
-        if screenshot_out.is_none() && std::env::var_os("SCRAWL_NO_ONBOARDING").is_none() {
+        // Onboarding opens on first launch, or for a permission that went away: in the app only.
+        // A review window beside it (`scrawl preview`) never records, so it doesn't need them,
+        // and an agent opening one mustn't put the permissions window in front of the person.
+        if host && screenshot_out.is_none() && std::env::var_os("SCRAWL_NO_ONBOARDING").is_none() {
             let sender = telemetry.ui_sender.clone();
             std::thread::spawn(move || {
                 if let Some(grants) = crate::onboarding::read_grants() {

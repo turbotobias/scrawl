@@ -836,6 +836,31 @@ final class HelperWindowKeys {
     NSApp.activate(ignoringOtherApps: true)
   }
 
+  /// Shows a window as whoever opened it wants: in front with the keys (`bringForward`), or,
+  /// when an agent opened it (`SCRAWL_BEHIND=1`), just behind the front app's front window
+  /// without the keys, so the person keeps working where they are.
+  func show(_ window: NSWindow) {
+    guard ProcessInfo.processInfo.environment["SCRAWL_BEHIND"] == "1" else {
+      bringForward(window)
+      return
+    }
+    let me = ProcessInfo.processInfo.processIdentifier
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+      as? [[String: Any]] ?? []
+    let top = list.first { info in
+      (info[kCGWindowOwnerPID as String] as? Int).map(Int32.init) == front
+        && front != me
+        && info[kCGWindowLayer as String] as? Int == 0
+        && (info[kCGWindowAlpha as String] as? Double ?? 1) > 0.01
+    }
+    if let number = top?[kCGWindowNumber as String] as? Int {
+      window.order(.below, relativeTo: number)
+    } else {
+      window.orderBack(nil)
+    }
+  }
+
   /// Before the helper exits.
   func handBack() {
     guard NSApp.isActive, let previous, !previous.isTerminated else { return }

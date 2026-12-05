@@ -92,7 +92,8 @@ fn apply_with(bundle: &Path, edited: &str, vocabulary_path: &Path) -> Result<Out
 
 /// Shows the editor and waits for it: the text saved, or `None` for Cancel.
 fn run_editor(input: &serde_json::Value) -> Result<Option<String>> {
-    let mut child = Command::new(crate::helper::path()?)
+    let mut command = Command::new(crate::helper::path()?);
+    let mut child = crate::helper::place(&mut command)
         .arg("transcript-editor")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

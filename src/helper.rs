@@ -14,6 +14,34 @@ use serde::Deserialize;
 
 use crate::model::{RgbaFrame, TranscriptData, TranscriptSegment, WordTiming};
 
+/// Whether the windows this process opens go behind the window in front instead of taking it.
+static BEHIND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For a command run from a shell that opens a window (`scrawl studio`, `scrawl preview`,
+/// `scrawl improve`): a person at a terminal, or `--front`, gets it in front with the keys; an
+/// agent's shell (no terminal on stdin) gets it just behind the window in front, so the person
+/// keeps working where they are. The app's own menu and buttons always open in front.
+pub fn open_windows_from_shell(front: bool) {
+    use std::io::IsTerminal;
+    let behind = !front && !std::io::stdin().is_terminal();
+    BEHIND.store(behind, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether this process's windows open behind the window in front (`open_windows_from_shell`).
+pub fn windows_behind() -> bool {
+    BEHIND.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Tells a helper that opens a window where it goes: `SCRAWL_BEHIND=1` behind the window in
+/// front, else in front (never inherited from whoever started this process).
+pub fn place(command: &mut Command) -> &mut Command {
+    if windows_behind() {
+        command.env("SCRAWL_BEHIND", "1")
+    } else {
+        command.env_remove("SCRAWL_BEHIND")
+    }
+}
+
 pub fn path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("SCRAWL_HELPER") {
         return Ok(PathBuf::from(path));

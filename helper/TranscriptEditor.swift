@@ -48,7 +48,7 @@ final class TranscriptEditorWindow: NSObject, NSApplicationDelegate, NSWindowDel
     window.delegate = self
     window.center()
     self.window = window
-    keys.bringForward(window)
+    keys.show(window)
     if let textView {
       window.makeFirstResponder(textView)
       textView.setSelectedRange(NSRange(location: 0, length: 0))

@@ -291,7 +291,7 @@ fn run(
     let state = session.state()?;
 
     let mut command = Command::new(crate::helper::path()?);
-    command.arg("studio");
+    crate::helper::place(&mut command).arg("studio");
     if let Some((path, at)) = &render {
         command.arg("--render").arg(path);
         if let Some(at) = at {

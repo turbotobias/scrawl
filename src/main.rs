@@ -528,6 +528,10 @@ enum Command {
         /// With `--render`, the moment shown (video ms).
         #[arg(long, hide = true)]
         at: Option<u64>,
+        /// Open the window in front with the keys. Without it, a window opened from an agent's
+        /// shell (no terminal) goes just behind the window in front.
+        #[arg(long)]
+        front: bool,
     },
     /// Fix a capture's words (select what was misheard, type what you said); names you fix are
     /// learned for next time. `--text` applies a whole new transcript without the window.
@@ -538,6 +542,10 @@ enum Command {
         /// The transcript as it should read, instead of opening the window.
         #[arg(long)]
         text: Option<String>,
+        /// Open the window in front with the keys. Without it, a window opened from an agent's
+        /// shell (no terminal) goes just behind the window in front.
+        #[arg(long)]
+        front: bool,
     },
     /// The names transcription spells your way (`~/.config/scrawl/vocabulary.json`).
     Vocab {
@@ -781,6 +789,10 @@ enum Command {
         /// Capture a window screenshot to this path and exit (for deterministic UI verification).
         #[arg(long)]
         capture_screenshot: Option<PathBuf>,
+        /// Open the window in front with the keys. Without it, a window opened from an agent's
+        /// shell (no terminal) goes just behind the window in front.
+        #[arg(long)]
+        front: bool,
     },
     /// Print a `<scheme>://scrawl?url=…&token=…` setup link (and QR code) for ScrawlKit on iPhone.
     #[command(alias = "tether-link")]
@@ -2670,10 +2682,17 @@ fn main() -> Result<()> {
             TuneCommand::Reset => ui::TuneAction::Reset,
             TuneCommand::Rust => ui::TuneAction::Rust,
         }),
-        Command::Studio { bundle, render, at } => {
+        Command::Studio {
+            bundle,
+            render,
+            at,
+            front,
+        } => {
+            helper::open_windows_from_shell(front);
             studio::editor::open(&bundle, render.map(|path| (path, at)), || {})
         }
-        Command::Improve { bundle, text } => {
+        Command::Improve { bundle, text, front } => {
+            helper::open_windows_from_shell(front);
             let outcome = match text {
                 Some(text) => Some(improve::apply(&bundle, &text)?),
                 None => improve::edit(&bundle)?,
@@ -3083,7 +3102,9 @@ fn main() -> Result<()> {
         Command::Preview {
             bundle,
             capture_screenshot,
+            front,
         } => {
+            helper::open_windows_from_shell(front);
             let initial = handoff::load_bundle(&bundle).ok().or_else(|| {
                 generate_demo_bundle(None)
                     .ok()

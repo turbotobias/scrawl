@@ -1011,7 +1011,7 @@ final class StudioWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.center()
     self.window = window
     _ = keys
-    keys.bringForward(window)
+    keys.show(window)
     monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
       guard let self else { return event }
       return self.key(event) ? nil : event

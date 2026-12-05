@@ -172,6 +172,38 @@ fn remember_front_app() {
     }
 }
 
+/// The review window just behind the front app's front window, without taking the keys (a
+/// window an agent opened; the person keeps working where they are).
+pub(super) fn put_review_window_behind_front() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(window) = app.windows().into_iter().find(|win| {
+        let size = win.frame().size;
+        (size.width - 1120.0).abs() < 8.0 && (size.height - 740.0).abs() < 8.0
+    }) else {
+        return;
+    };
+    let front_pid = objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map_or(0, |app| app.processIdentifier());
+    let front = (front_pid != std::process::id() as i32)
+        .then(|| {
+            crate::windows::raw_windows()
+                .into_iter()
+                .find(|w| w.pid == front_pid && w.layer == 0 && w.alpha > 0.01)
+        })
+        .flatten();
+    match front {
+        Some(front) => window.orderWindow_relativeTo(
+            objc2_app_kit::NSWindowOrderingMode::Below,
+            front.id as isize,
+        ),
+        None => window.orderBack(None),
+    }
+}
+
 /// A menu bar (accessory) app isn't active when its menu or capsule is used, and keys only
 /// reach its windows while it is: remember the app in front, then activate ignoring other apps
 /// (the cooperative `NSApp.activate()` may leave the window behind the app in front).

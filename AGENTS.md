@@ -25,6 +25,7 @@ Scrawl is the human-to-agent half of a feedback loop: the agent builds, the huma
 ## Safety and recovery
 
 - Never end, restart or record over the person's capture. To film the screen yourself, use `scrawl record --out …` (silent; the app records it beside their recording and up to five others; `docs/capture.md`): never their shortcut, a second `scrawl app`, `pkill`, or an install while `scrawl live` lists anything.
+- Don't take the front from the person. `scrawl studio`, `scrawl preview` and `scrawl improve` from your shell open behind their window (`--front` only when they ask to see it now); open files and players with `open -g`.
 - Never `tccutil reset` Kit's real grants to test permissions (preview the permission panel instead; see `docs/onboarding-and-settings.md`).
 - Test more than one display with a `CGVirtualDisplay` (`scripts/virtual-display.swift`), never on Kit's desk Mac.
 - Never wake or flash Kit's displays: no `caffeinate -d`/`-u`, no real-screen recordings or benchmarks on the Studio (`perf/screen-guard.sh` refuses there). Use the MacBook Pro under `/tmp/pro-gui.lock`, a virtual display or a macvm VM.
