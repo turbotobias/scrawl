@@ -841,6 +841,10 @@ pub struct SharedCaptureTelemetry {
     /// When the last key tap was tried (ms since `UNIX_EPOCH`), to space out retries.
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     tap_tried_ms: AtomicU64,
+    /// How many tries in a row macOS has refused, since the tap last worked or Accessibility was
+    /// last off: each waits longer, and only the first is logged (`tap_retry`).
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    tap_refused: AtomicU64,
     /// Whether key presses are arriving (macOS's key tap, Windows' keyboard hook).
     tap_live: AtomicBool,
     /// Esc went down since the UI loop last looked (`take_escape`).
@@ -905,6 +909,7 @@ impl SharedCaptureTelemetry {
             tap_run_loop: AtomicU64::new(0),
             tap_starting: AtomicBool::new(false),
             tap_tried_ms: AtomicU64::new(0),
+            tap_refused: AtomicU64::new(0),
             tap_live: AtomicBool::new(false),
             escape_pressed: AtomicBool::new(false),
             start_glow: AtomicBool::new(false),
@@ -1144,7 +1149,7 @@ impl SharedCaptureTelemetry {
         let keys = if self.tap_live.load(Ordering::Acquire) {
             platform::KEY_SOURCE
         } else {
-            platform::NO_KEY_SOURCE
+            platform::no_key_source()
         };
         scrawl_log(format!("session clicks from {clicks}, keys from {keys}"));
     }

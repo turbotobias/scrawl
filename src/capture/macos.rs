@@ -31,8 +31,15 @@ pub const MAX_CAPTURE_SCALE: f64 = 2.0;
 /// Where a session's clicks and keys come from, for the log.
 pub(super) const MOUSE_SOURCE: &str = "the mouse monitor";
 pub(super) const KEY_SOURCE: &str = "the key tap";
-pub(super) const NO_KEY_SOURCE: &str =
-    "nowhere (Accessibility off; the record shortcut still works)";
+
+/// Why a session has no keys, for the log.
+pub(super) fn no_key_source() -> &'static str {
+    if accessibility_granted() {
+        "nowhere (no key tap though Accessibility is on: macOS refuses it, or Secure Input is on; the record shortcut still works)"
+    } else {
+        "nowhere (Accessibility off; the record shortcut still works)"
+    }
+}
 
 /// `~/Library/Logs/Scrawl`.
 pub fn log_dir() -> Option<PathBuf> {
@@ -331,6 +338,7 @@ unsafe extern "C" {
     fn CGDisplayPixelsHigh(display: u32) -> usize;
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
     fn AXIsProcessTrusted() -> bool;
 }
 
@@ -1652,6 +1660,32 @@ fn sck_lists_windows(ids: &[u32]) -> Vec<u32> {
         .unwrap_or_default()
 }
 
+/// When a key tap that macOS refuses is tried again, and what is logged of it. macOS can refuse
+/// the tap for as long as Scrawl runs though Accessibility is on (a stale Input Monitoring record
+/// does: `docs/onboarding-and-settings.md`). Tried and logged every 2 s, that was 1.5 million
+/// lines in five weeks on one Mac. So each refusal in a row waits twice as long, up to a minute,
+/// and only the first is logged.
+mod tap_retry {
+    const FIRST_MS: u64 = 2_000;
+    const MOST_MS: u64 = 60_000;
+
+    /// How long after a try the next may come, after `refused` refusals in a row.
+    pub fn wait_ms(refused: u64) -> u64 {
+        let doubled = refused.saturating_sub(1).min(16);
+        FIRST_MS.saturating_mul(1 << doubled).min(MOST_MS)
+    }
+
+    /// Whether a try is due.
+    pub fn due(now_ms: u64, tried_ms: u64, refused: u64) -> bool {
+        now_ms.saturating_sub(tried_ms) >= wait_ms(refused)
+    }
+
+    /// Whether a refusal is logged: the first in a row, after `refused_before` others.
+    pub fn logged(refused_before: u64) -> bool {
+        refused_before == 0
+    }
+}
+
 /// Keeps the key event tap in step with Accessibility, which macOS reports live: makes the tap
 /// once it's on (no relaunch), stops it if it's turned off (an active tap whose grant is gone can
 /// hold up input), and re-enables it if macOS turned it off. Returns whether it is delivering.
@@ -1662,13 +1696,22 @@ fn check_key_tap(telemetry: &Arc<SharedCaptureTelemetry>) -> bool {
     if !trusted && !tap.is_null() {
         stop_key_tap(telemetry);
     }
+    if !trusted {
+        // Switched on again, the tap is tried at once, and what comes of it is logged afresh.
+        telemetry.tap_refused.store(0, Ordering::Release);
+        telemetry.tap_tried_ms.store(0, Ordering::Release);
+    }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
     if trusted
         && tap.is_null()
-        && now_ms.saturating_sub(telemetry.tap_tried_ms.load(Ordering::Acquire)) >= 2_000
+        && tap_retry::due(
+            now_ms,
+            telemetry.tap_tried_ms.load(Ordering::Acquire),
+            telemetry.tap_refused.load(Ordering::Acquire),
+        )
         && !telemetry.tap_starting.swap(true, Ordering::AcqRel)
     {
         telemetry.tap_tried_ms.store(now_ms, Ordering::Release);
@@ -1852,22 +1895,36 @@ fn spawn_key_tap(telemetry: Arc<SharedCaptureTelemetry>) {
             // tap = 1 (kCGSessionEventTap), place = 1 (kCGTailAppendEventTap),
             // options = 0 (kCGEventTapOptionDefault).
             let tap = unsafe { CGEventTapCreate(1, 1, 0, mask, key_tap_callback, user_info) };
-            scrawl_log(format!(
-                "key tap: CGEventTapCreate -> {tap:p} (Accessibility {})",
-                if accessibility_granted() { "on" } else { "off" }
-            ));
             let source = if tap.is_null() {
                 ptr::null_mut()
             } else {
                 unsafe { CFMachPortCreateRunLoopSource(ptr::null(), tap, 0) }
             };
             if source.is_null() {
+                let refused_before = telemetry.tap_refused.fetch_add(1, Ordering::AcqRel);
+                if tap_retry::logged(refused_before) {
+                    scrawl_log(format!(
+                        "key tap refused (CGEventTapCreate -> {tap:p}; Accessibility {}, posting events {}): Esc, ⌘Z and the ⌘ shortcuts of a capture won't be seen. Scrawl tries again, up to once a minute, and says so here once. With both on, a stale Input Monitoring record for Scrawl is the usual cause: docs/onboarding-and-settings.md",
+                        if accessibility_granted() { "on" } else { "off" },
+                        if unsafe { CGPreflightPostEventAccess() } {
+                            "allowed"
+                        } else {
+                            "not allowed"
+                        }
+                    ));
+                }
                 if tap.is_null() {
                     let _ = unsafe { Arc::from_raw(user_info.cast::<SharedCaptureTelemetry>()) };
                 }
                 telemetry.tap_starting.store(false, Ordering::Release);
                 return;
             }
+            let refused = telemetry.tap_refused.swap(0, Ordering::AcqRel);
+            scrawl_log(if refused == 0 {
+                "key tap made".to_owned()
+            } else {
+                format!("key tap made, after {refused} refusals")
+            });
             let run_loop = unsafe { CFRunLoopGetCurrent() };
             let retained = unsafe { CFRetain(run_loop.cast_const()) } as u64;
             telemetry.tap_run_loop.store(retained, Ordering::Release);
@@ -2175,6 +2232,46 @@ fn ansi_key_char(keycode: u16) -> Option<char> {
 mod tests {
     use super::*;
     use crate::model::TargetFrame;
+
+    /// A day of the HID poller (a look every 500 ms) at a tap macOS refuses every time:
+    /// (tries, lines logged).
+    fn a_day_refused(first_refused: u64) -> (u64, u64) {
+        let (mut tried_ms, mut refused) = (0, first_refused);
+        let (mut tries, mut logged) = (0, 0);
+        // The clock is nowhere near zero, as when the app has just started.
+        let start = 1_796_000_000_000_u64;
+        for now_ms in (start..start + 24 * 3_600_000).step_by(500) {
+            if tap_retry::due(now_ms, tried_ms, refused) {
+                tried_ms = now_ms;
+                tries += 1;
+                logged += u64::from(tap_retry::logged(refused));
+                refused += 1;
+            }
+        }
+        (tries, logged)
+    }
+
+    #[test]
+    fn a_refused_key_tap_is_tried_less_and_less_and_logged_once() {
+        // 2 s, then twice as long each time, up to a minute.
+        let waits: Vec<u64> = (0..9).map(tap_retry::wait_ms).collect();
+        assert_eq!(
+            waits,
+            [2_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]
+        );
+        assert_eq!(tap_retry::wait_ms(u64::MAX), 60_000);
+        // The first try comes at once, as it always did.
+        assert!(tap_retry::due(1_796_000_000_000, 0, 0));
+        // It used to be 43 200 tries and as many lines a day.
+        let (tries, logged) = a_day_refused(0);
+        assert!((1_400..1_500).contains(&tries), "{tries} tries");
+        assert_eq!(logged, 1);
+        // Accessibility switched off and on again starts over (`check_key_tap` clears both
+        // counts): tried at once, and logged once more.
+        assert!(tap_retry::due(1_796_000_000_000, 0, 0) && tap_retry::logged(0));
+        // Between a refusal and the tap working nothing is written.
+        assert!(!tap_retry::logged(1) && !tap_retry::logged(40_000));
+    }
 
     #[test]
     fn shortcut_keys_are_named_by_the_layout_not_their_qwerty_position() {

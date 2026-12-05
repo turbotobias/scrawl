@@ -47,6 +47,10 @@ pub(super) const MOUSE_SOURCE: &str = "the mouse hook";
 pub(super) const KEY_SOURCE: &str = "the keyboard hook";
 pub(super) const NO_KEY_SOURCE: &str = "polled key state (keyboard hook off)";
 
+pub(super) fn no_key_source() -> &'static str {
+    NO_KEY_SOURCE
+}
+
 /// `VK_S`. Windows maps virtual keys through the active layout, so the key that types S is
 /// `VK_S` on Dvorak too.
 pub const KEY_S: u16 = 0x53;
