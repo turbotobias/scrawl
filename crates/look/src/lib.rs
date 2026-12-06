@@ -2,6 +2,7 @@
 //!
 //! - [`catalogue`]: the skies and surfaces a world can be made of, where each comes from, its
 //!   licence and its files pinned by SHA-256.
+//! - [`credits`]: who made each one, its credit line, and where to support its source.
 //! - [`fetch`]: getting those files into a folder, checked, once.
 //! - [`bake`]: a sky's light measured from its photograph: the sun as a light that casts
 //!   shadows, the rest as nine numbers of ambient light, and an exposure that meters every sky
@@ -16,5 +17,6 @@
 
 pub mod bake;
 pub mod catalogue;
+pub mod credits;
 pub mod fetch;
 pub mod shade;

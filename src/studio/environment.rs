@@ -307,6 +307,26 @@ pub enum Assets {
 }
 
 impl Assets {
+    /// A catalogue choice's credit: its line ("by …, from Poly Haven (CC0 1.0)"), its page at
+    /// its source and the source's support page. None for ours.
+    pub fn credit(id: &str) -> Option<(String, String, &'static str)> {
+        let (source, source_id) = look::catalogue::SKIES
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.source, s.source_id))
+            .or_else(|| {
+                look::catalogue::SURFACES
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.source, s.source_id))
+            })?;
+        Some((
+            look::credits::line(source, source_id),
+            source.page(source_id),
+            look::credits::support(source),
+        ))
+    }
+
     /// Each choice: its id, its label and who made it (empty for ours).
     pub fn choices(self) -> Vec<(&'static str, &'static str, &'static str)> {
         match self {
@@ -914,6 +934,18 @@ pub(crate) fn schema_of(props: &[Prop]) -> Value {
                             "credits".into(),
                             choices.iter().map(|c| c.2).collect::<Vec<_>>().into(),
                         );
+                        // Who made each, its page and where to support its source ("" for ours).
+                        let credit: Vec<_> = choices.iter().map(|c| Assets::credit(c.0)).collect();
+                        let part = |f: fn(&(String, String, &str)) -> String| -> Value {
+                            credit
+                                .iter()
+                                .map(|c| c.as_ref().map(f).unwrap_or_default())
+                                .collect::<Vec<_>>()
+                                .into()
+                        };
+                        o.insert("bylines".into(), part(|c| c.0.clone()));
+                        o.insert("pages".into(), part(|c| c.1.clone()));
+                        o.insert("supports".into(), part(|c| c.2.to_owned()));
                     }
                 }
                 Value::Object(o)

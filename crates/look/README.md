@@ -5,6 +5,9 @@ the other has.
 
 - `catalogue`: photographed skies and scanned surfaces (Poly Haven, ambientCG; CC0), each with its
   page, licence, real size and files pinned by SHA-256.
+- `credits`: who made each asset (as its source names them), its credit line ("by Greg Zaal and
+  Jarod Guest, from Poly Haven (CC0 1.0)") and where to support its source. Show it beside the
+  asset: CC0 needs no credit, but Poly Haven appreciates it and its API terms ask for a light one.
 - `fetch`: the files into a folder with `curl`, checked against their SHA-256 and renamed into
   place; mirrors are tried first.
 - `bake` (feature `decode`, on by default): a sky's light from its photograph. The sun as one light

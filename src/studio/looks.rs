@@ -163,31 +163,43 @@ pub fn command(fetch_id: Option<&str>) -> Result<()> {
     let mb = |bytes: u64| bytes as f64 / 1e6;
     println!("Skies (world.sky), from {}:", dir().display());
     for s in catalogue::SKIES {
-        let here = if fetcher.has(s.id, &[s.file]) { "here" } else { "not fetched" };
+        let here = if fetcher.has(s.id, &[s.file]) {
+            "here"
+        } else {
+            "not fetched"
+        };
         println!(
-            "  {:<12} {:<16} {:>4.1} MB  {} ({}) · {here}",
+            "  {:<12} {:<16} {:>4.1} MB  {} · {} · {here}",
             s.id,
             s.label,
             mb(s.file.bytes),
-            s.source.name(),
+            look::credits::line(s.source, s.source_id),
             s.source.page(s.source_id)
         );
     }
     println!("Surfaces (world.surface), besides the painted plain, concrete, wood and tile:");
     for s in catalogue::SURFACES {
         let files = s.maps.files();
-        let here = if fetcher.has(s.id, &files) { "here" } else { "not fetched" };
+        let here = if fetcher.has(s.id, &files) {
+            "here"
+        } else {
+            "not fetched"
+        };
         println!(
-            "  {:<14} {:<16} {:>4.1} MB  {:.2} m  {} ({}) · {here}",
+            "  {:<14} {:<16} {:>4.1} MB  {:.2} m  {} · {} · {here}",
             s.id,
             s.label,
             mb(files.iter().map(|f| f.bytes).sum()),
             s.metres,
-            s.source.name(),
+            look::credits::line(s.source, s.source_id),
             s.source.page(s.source_id)
         );
     }
-    println!("All CC0. Your own sky: Studio's Light → Your own sky… (.hdr or .exr).");
+    println!("Your own sky: Studio's Light → Your own sky… (.hdr or .exr).");
+    println!(
+        "Poly Haven is funded by its patrons; if these help you, consider supporting it: {}",
+        look::credits::support(catalogue::Source::PolyHaven)
+    );
     Ok(())
 }
 

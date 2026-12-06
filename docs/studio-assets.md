@@ -43,13 +43,30 @@ a phone can't match, and its surfaces are measured at a known size. Making our o
 for something worse. What is worth making is a person's own sky: *Your own sky…* reads any `.hdr` or
 `.exr`, such as one from a 360° camera of their desk.
 
-**Poly Haven's terms.** Its API's [terms](https://github.com/Poly-Haven/Public-API/blob/master/ToS.md)
-ask for a User-Agent naming the software (Scrawl sends `Scrawl/<version> (+https://github.com/turbotobias/scrawl)`)
-and credit where the assets are shown (the picker labels each "· Poly Haven" and says *From Poly
-Haven, CC0*). They also ask a project that puts the API in front of its users to get in touch. Scrawl
-doesn't call the API at run time: the catalogue was read from it once, and the app fetches the files
-by their pinned URLs. The files are on Poly Haven's own CDN; a mirror of our own (R2) can be listed
-in `Fetcher::mirrors` and is tried first, by checksum.
+**What Poly Haven asks, and what Scrawl does.** Read on 2026-12-06 from their
+[license](https://polyhaven.com/license), the API's [terms](https://github.com/Poly-Haven/Public-API/blob/master/ToS.md)
+and their [corporate page](https://polyhaven.com/corporate):
+
+- *Every request names the software* (terms 2.4), so they can count an app's use together. Every
+  download Scrawl makes, and the one-off reads of the API that built the catalogue, send
+  `Scrawl/<version> (+https://github.com/turbotobias/scrawl)`.
+- *Say where the content comes from, lightly, and never as if Poly Haven made or endorses the
+  product* (terms 2.5, for products that show content from the live API; the CC0 assets
+  themselves need no credit, "although it is appreciated"). Scrawl credits them anyway: the
+  picker names each one "· Poly Haven", and under the chosen one says who made it, from where and
+  under what licence ("By Greg Zaal and Jarod Guest, from Poly Haven (CC0 1.0)"), with a link to
+  the asset's own page and one to support Poly Haven. `scrawl looks` prints the same.
+- *Don't degrade the service* (terms 2.6). Each file is fetched once per Mac, at 2K rather than
+  the largest, only when a scene uses it, and kept; an export never fetches what is already
+  here.
+- *Support, if you benefit* (license page; terms 2.7). Poly Haven is funded mostly by its patrons:
+  the picker and `scrawl looks` point to [its Patreon](https://www.patreon.com/polyhaven). A
+  company that depends on the library can also fund it directly or buy a bulk snapshot (the
+  corporate page). Whether Scrawl gives is the owner's decision, not the code's.
+
+The files come from Poly Haven's own CDN, so their counts see every download. A mirror of our own
+(`Fetcher::mirrors`) is only for when theirs fails, never in front of it, which would hide the
+use they track.
 
 ## The set
 
@@ -57,29 +74,32 @@ Eight skies and ten surfaces, chosen to cover the moods a product shot needs, ea
 phone at rest and from a low camera. Skies are 2K EXR or HDR (5 MB each), enough for light and
 blurred reflections; surfaces are 2K JPEG, three maps each (2 to 10 MB). All eighteen are 116 MB.
 
-| Sky | Poly Haven | Mood |
-|---|---|---|
-| Small studio | `studio_small_09` | Softboxes, neutral |
-| Warm studio | `brown_photostudio_02` | Warm, wood |
-| Loft | `photo_studio_loft_hall` | Big windows, daylight |
-| Clouds | `kloofendal_48d_partly_cloudy_puresky` | Open sky, no ground |
-| Sunrise | `spruit_sunrise` | Low sun, long shadows |
-| Plaza | `canary_wharf` | City, glass |
-| River | `shanghai_bund` | City at dusk |
-| Night | `moonless_golf` | Dark, starlit |
+| Sky | Poly Haven | By | Mood |
+|---|---|---|---|
+| Small studio | [`studio_small_09`](https://polyhaven.com/a/studio_small_09) | Sergej Majboroda | Softboxes, neutral |
+| Warm studio | [`brown_photostudio_02`](https://polyhaven.com/a/brown_photostudio_02) | Sergej Majboroda | Warm, wood |
+| Loft | [`photo_studio_loft_hall`](https://polyhaven.com/a/photo_studio_loft_hall) | Sergej Majboroda | Big windows, daylight |
+| Clouds | [`kloofendal_48d_partly_cloudy_puresky`](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky) | Greg Zaal, Jarod Guest | Open sky, no ground |
+| Sunrise | [`spruit_sunrise`](https://polyhaven.com/a/spruit_sunrise) | Greg Zaal | Low sun, long shadows |
+| Plaza | [`canary_wharf`](https://polyhaven.com/a/canary_wharf) | Andreas Mischok | City, glass |
+| River | [`shanghai_bund`](https://polyhaven.com/a/shanghai_bund) | Greg Zaal | City at dusk |
+| Night | [`moonless_golf`](https://polyhaven.com/a/moonless_golf) | Greg Zaal | Dark, starlit |
 
-| Surface | Poly Haven | Repeats every |
-|---|---|---|
-| Worn concrete | `concrete_floor_02` | 2 m, broken up |
-| Boards | `wood_floor` | 1.7 m |
-| Dark wood | `dark_wood` | 2 m |
-| Oak | `oak_veneer_01` | 1.83 m, broken up |
-| Plywood | `plywood` | 0.5 m, broken up |
-| Limestone | `marble_01` | 1.5 m |
-| Terrazzo | `terrazzo_tiles` | 2 m |
-| Ceramic | `interior_tiles` | 1.9 m |
-| Granite | `granite_tile_03` | 1.8 m |
-| Asphalt | `asphalt_02` | 3 m, broken up |
+| Surface | Poly Haven | By | Repeats every |
+|---|---|---|---|
+| Worn concrete | [`concrete_floor_02`](https://polyhaven.com/a/concrete_floor_02) | Rob Tuytel | 2 m, broken up |
+| Boards | [`wood_floor`](https://polyhaven.com/a/wood_floor) | Dimitrios Savva | 1.7 m |
+| Dark wood | [`dark_wood`](https://polyhaven.com/a/dark_wood) | Dimitrios Savva, Dario Barresi, Rico Cilliers | 2 m |
+| Oak | [`oak_veneer_01`](https://polyhaven.com/a/oak_veneer_01) | Jenelle van Heerden | 1.83 m, broken up |
+| Plywood | [`plywood`](https://polyhaven.com/a/plywood) | Rob Tuytel | 0.5 m, broken up |
+| Limestone | [`marble_01`](https://polyhaven.com/a/marble_01) | Rob Tuytel | 1.5 m |
+| Terrazzo | [`terrazzo_tiles`](https://polyhaven.com/a/terrazzo_tiles) | Amal Kumar | 2 m |
+| Ceramic | [`interior_tiles`](https://polyhaven.com/a/interior_tiles) | Charlotte Baglioni | 1.9 m |
+| Granite | [`granite_tile_03`](https://polyhaven.com/a/granite_tile_03) | Charlotte Baglioni | 1.8 m |
+| Asphalt | [`asphalt_02`](https://polyhaven.com/a/asphalt_02) | Rob Tuytel | 3 m, broken up |
+
+The makers are in `look::credits`, as Poly Haven's API names them; a test keeps every Poly
+Haven asset in the catalogue credited.
 
 "Broken up" surfaces have no grid, so the shader hides the repeat (each tile of the pattern is
 shifted and turned by a hash of where it is). Tiles and boards keep their grid.
@@ -117,7 +137,8 @@ PaceMap draws terrain with Bevy (wgpu, WGSL) and needs the same things: skies, g
 exposure that holds from noon to night, a tone curve. The `look` crate is the one place for them:
 
 - `look::catalogue`: every sky and surface, its source, licence and checksums.
-- `look::fetch`: the checked download, with mirrors.
+- `look::credits`: who made each one, its credit line, and where to support its source.
+- `look::fetch`: the checked download, with mirrors as a fallback.
 - `look::bake`: a sky's sun, ambient light and exposure.
 - `look::shade` (`shade.wgsl`): functions with no bindings, prefixed `look_`: the BRDF, the sky's
   light on a surface, the ground projection, normal maps, the two tone curves. Bevy imports it as a

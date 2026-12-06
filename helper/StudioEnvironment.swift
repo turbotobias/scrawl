@@ -86,6 +86,10 @@ struct StudioEnvProp: Hashable {
   /// For a choice from the look catalogue: each one's name, and who made it ("" for ours).
   var labels: [String]
   var credits: [String]
+  /// For a catalogue choice: "by …, from Poly Haven (CC0 1.0)", its page, its source's support page.
+  var bylines: [String]
+  var pages: [String]
+  var supports: [String]
 
   init?(_ o: [String: Any]) {
     guard let path = o["path"] as? String, let kind = o["kind"] as? String else { return nil }
@@ -97,6 +101,9 @@ struct StudioEnvProp: Hashable {
     choices = o["choices"] as? [String] ?? []
     labels = o["labels"] as? [String] ?? []
     credits = o["credits"] as? [String] ?? []
+    bylines = o["bylines"] as? [String] ?? []
+    pages = o["pages"] as? [String] ?? []
+    supports = o["supports"] as? [String] ?? []
   }
 
   /// A choice as the picker shows it: "Small studio · Poly Haven".
@@ -122,6 +129,7 @@ struct StudioEnvProp: Hashable {
     "world.reflect": "Reflection", "world.rough": "Floor roughness", "world.grid": "Grid", "world.gridColor": "Grid color",
     "world.fog": "Fog", "world.particles": "Particles", "world.particleColor": "Particle color",
     "world.particleSize": "Particle size", "world.sky": "Light", "world.reach": "Floor reach",
+    "world.hills": "Hills", "world.sun": "Sun in the sky",
     "world.blur": "Sky blur", "world.scale": "Pattern size", "finish.tone": "Tone curve", "world.surface": "Surface",
     "finish.exposure": "Exposure", "finish.bloom": "Bloom", "finish.vignette": "Vignette", "finish.grain": "Grain",
   ]
@@ -250,7 +258,10 @@ struct StudioEnvironmentSection: View {
   @State private var saving = false
   @State private var name = ""
   @FocusState private var nameFocused: Bool
-  @State private var open: Set<String> = []
+  /// The sections shown open; `SCRAWL_STUDIO_RENDER_OPEN=light,world` opens some for checking
+  /// with `scrawl studio B --render P`.
+  @State private var open: Set<String> = Set(
+    (ProcessInfo.processInfo.environment["SCRAWL_STUDIO_RENDER_OPEN"] ?? "").split(separator: ",").map(String.init))
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -469,7 +480,24 @@ struct StudioEnvironmentSection: View {
           .font(.caption)
         }
         if let i = prop.choices.firstIndex(of: chosen), i < prop.credits.count, !prop.credits[i].isEmpty {
-          Text("From \(prop.credits[i]), CC0").font(.caption2).foregroundStyle(.tertiary)
+          // The makers and where it's from (Poly Haven's terms 2.5, and their thanks), its page,
+          // and their support page: lightly, and never as if Poly Haven made Scrawl.
+          VStack(alignment: .leading, spacing: 2) {
+            Text(i < prop.bylines.count && !prop.bylines[i].isEmpty
+              ? prop.bylines[i].prefix(1).uppercased() + prop.bylines[i].dropFirst()
+              : "From \(prop.credits[i]), CC0")
+              .foregroundStyle(.tertiary)
+              .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+              if i < prop.pages.count, let page = URL(string: prop.pages[i]) {
+                Link("Its page", destination: page)
+              }
+              if i < prop.supports.count, let support = URL(string: prop.supports[i]) {
+                Link("Support \(prop.credits[i])", destination: support)
+              }
+            }
+          }
+          .font(.caption2)
         }
       }
       .font(.callout)
