@@ -296,6 +296,26 @@ struct DeskBrief: Codable, Equatable {
   var look = "dusk"
   var materials: [DeskMaterial] = []
   var createdMs: Int = 0
+  /// The preset that directs the film; nil: Studio's own rules.
+  var preset: String?
+}
+
+/// A preset from `scrawl film presets --json`: a guide kept where it lives, read at each Make.
+struct DeskPreset: Decodable, Identifiable, Equatable {
+  let name: String
+  let path: String
+  var builtIn = false
+  var holds = ""
+  var id: String { name }
+
+  enum CodingKeys: String, CodingKey { case name, path, builtIn, holds }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    name = try c.decode(String.self, forKey: .name)
+    path = try c.decode(String.self, forKey: .path)
+    builtIn = try c.decodeIfPresent(Bool.self, forKey: .builtIn) ?? false
+    holds = try c.decodeIfPresent(String.self, forKey: .holds) ?? ""
+  }
 }
 
 struct DeskMaterial: Codable, Equatable, Hashable {
@@ -338,12 +358,16 @@ struct DeskResult: Equatable {
   let breakMs: Int?
   let shape: String
   let made: Date
+  /// The preset that directed it, and its director's notes.
+  var directedBy: String? = nil
+  var directorNotes: URL? = nil
 }
 
 @MainActor
 final class DeskModel: ObservableObject {
   @Published var films: [DeskFilm] = []
   @Published var recordings: [DeskRecording] = []
+  @Published var presets: [DeskPreset] = []
   @Published var dir: URL?
   @Published var brief = DeskBrief() {
     didSet { if brief != oldValue, !loading { scheduleSave() } }
@@ -368,8 +392,13 @@ final class DeskModel: ObservableObject {
 
   func start() {
     Task { await refresh() }
+    // Films and presets an agent makes from a shell show up here too.
     refresher = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
-      Task { @MainActor in await self?.refreshRecordings() }
+      Task { @MainActor in
+        await self?.refreshRecordings()
+        await self?.refreshFilms()
+        await self?.refreshPresets()
+      }
     }
     focusWords += 1
   }
@@ -377,6 +406,7 @@ final class DeskModel: ObservableObject {
   func refresh() async {
     await refreshRecordings()
     await refreshFilms()
+    await refreshPresets()
     if dir == nil, let latest = films.first, latest.film == nil {
       // An unmade film from last time is picked up again.
       select(latest)
@@ -392,6 +422,57 @@ final class DeskModel: ObservableObject {
     }
     seen = paths
     if list != recordings { recordings = list }
+  }
+
+  func refreshPresets() async {
+    let run = await ScrawlTool.run(["film", "presets", "--json"])
+    guard run.status == 0, let list = try? JSONDecoder().decode([DeskPreset].self, from: Data(run.out.utf8)) else { return }
+    if list != presets { presets = list }
+  }
+
+  var preset: DeskPreset? {
+    brief.preset.flatMap { name in presets.first { $0.name.caseInsensitiveCompare(name) == .orderedSame } }
+  }
+
+  /// A file or folder becomes a preset where it lives: it is read again at every Make, so a change
+  /// to it reaches the next film.
+  func addPreset() {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.prompt = "Use as Preset"
+    panel.message = "A guide for making films: a skill folder, a style guide, a brand book, notes. Studio keeps a reference, not a copy."
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    let alert = NSAlert()
+    alert.messageText = "Name this preset"
+    alert.informativeText = url.path
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+    field.stringValue = url.deletingPathExtension().lastPathComponent
+    alert.accessoryView = field
+    alert.addButton(withTitle: "Add")
+    alert.addButton(withTitle: "Cancel")
+    alert.window.initialFirstResponder = field
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    let name = field.stringValue.trimmingCharacters(in: .whitespaces)
+    guard !name.isEmpty else { return }
+    Task {
+      let run = await ScrawlTool.run(["film", "preset", "add", name, url.path])
+      if run.status != 0 {
+        error = run.err.trimmingCharacters(in: .whitespacesAndNewlines)
+        return
+      }
+      await refreshPresets()
+      brief.preset = presets.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.name ?? name
+    }
+  }
+
+  func removePreset(_ preset: DeskPreset) {
+    Task {
+      _ = await ScrawlTool.run(["film", "preset", "remove", preset.name])
+      if brief.preset == preset.name { brief.preset = nil }
+      await refreshPresets()
+    }
   }
 
   func refreshFilms() async {
@@ -451,7 +532,8 @@ final class DeskModel: ObservableObject {
     let summary = (try? Data(contentsOf: dir.appending(path: "film-summary.json"))).flatMap { try? JSONDecoder().decode(FilmSummary.self, from: $0) }
     result = DeskResult(
       film: film, idea: summary?.idea ?? "", lengthMs: summary?.lengthMs ?? 0, notes: summary?.notes ?? [],
-      rows: summary?.rows ?? [], breakMs: summary?.breakMs, shape: summary?.shape ?? "", made: made
+      rows: summary?.rows ?? [], breakMs: summary?.breakMs, shape: summary?.shape ?? "", made: made,
+      directedBy: summary?.directedBy?.preset, directorNotes: summary?.directedBy?.notes.map { URL(filePath: $0) }
     )
   }
 
@@ -561,7 +643,6 @@ final class DeskModel: ObservableObject {
           self.status = say
         } else if let p = value["progress"] as? Double {
           self.progress = p
-          self.status = "Rendering"
         } else if let e = value["error"] as? String {
           failed = e
         } else if let done = value["done"] as? [String: Any],
@@ -570,7 +651,8 @@ final class DeskModel: ObservableObject {
           try? json.write(to: dir.appending(path: "film-summary.json"), options: .atomic)
           self.result = DeskResult(
             film: URL(filePath: summary.film), idea: summary.idea, lengthMs: summary.lengthMs, notes: summary.notes,
-            rows: summary.rows, breakMs: summary.breakMs, shape: summary.shape, made: Date()
+            rows: summary.rows, breakMs: summary.breakMs, shape: summary.shape, made: Date(),
+            directedBy: summary.directedBy?.preset, directorNotes: summary.directedBy?.notes.map { URL(filePath: $0) }
           )
         }
       }
@@ -595,8 +677,14 @@ struct FilmSummary: Decodable {
   var rows: [DeskRow] = []
   var breakMs: Int?
   var shape: String = ""
+  var directedBy: Directed?
 
-  enum CodingKeys: String, CodingKey { case film, idea, lengthMs, notes, rows, breakMs, shape }
+  struct Directed: Decodable {
+    let preset: String
+    let notes: String?
+  }
+
+  enum CodingKeys: String, CodingKey { case film, idea, lengthMs, notes, rows, breakMs, shape, directedBy }
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     film = try c.decode(String.self, forKey: .film)
@@ -606,6 +694,7 @@ struct FilmSummary: Decodable {
     rows = try c.decodeIfPresent([DeskRow].self, forKey: .rows) ?? []
     breakMs = try c.decodeIfPresent(Int.self, forKey: .breakMs)
     shape = try c.decodeIfPresent(String.self, forKey: .shape) ?? ""
+    directedBy = try c.decodeIfPresent(Directed.self, forKey: .directedBy)
   }
 }
 
@@ -832,7 +921,9 @@ struct DeskBriefView: View {
         VStack(alignment: .leading, spacing: 6) {
           ZStack(alignment: .topLeading) {
             if model.brief.words.isEmpty {
-              Text("What is it? One sentence is the idea.\nLines after it go on screen.\nEnd with what to do, and a name.")
+              Text(model.brief.preset == nil
+                ? "What is it? One sentence is the idea.\nLines after it go on screen.\nEnd with what to do, and a name."
+                : "Tell the director what you want: the idea, who it's for,\nwhat to show, how long, how it ends. Say it any way.")
                 .font(.system(size: 14))
                 .foregroundStyle(.tertiary)
                 .padding(.horizontal, 5)
@@ -847,7 +938,9 @@ struct DeskBriefView: View {
           }
           .padding(6)
           .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
-          Text("A line starting music: or look: sets the sound or the world, and isn't shown.")
+          Text(model.brief.preset == nil
+            ? "A line starting music: or look: sets the sound or the world, and isn't shown."
+            : "Your words are the director's brief; the preset is how it makes films.")
             .font(.system(size: 11)).foregroundStyle(.secondary)
         }
 
@@ -1029,7 +1122,44 @@ struct DeskOptions: View {
           .toggleStyle(.switch).controlSize(.small)
           .help("The end leads back into the start, with no closing cards")
       }
+      HStack(alignment: .top, spacing: 12) {
+        Text("Preset").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+          .padding(.top, 4)
+        VStack(alignment: .leading, spacing: 4) {
+          HStack(spacing: 8) {
+            Picker("", selection: $model.brief.preset) {
+              Text("Studio's rules").tag(String?.none)
+              ForEach(model.presets) { p in
+                Text(p.name).tag(Optional(p.name))
+              }
+            }
+            .labelsHidden().pickerStyle(.menu).frame(width: 210)
+            Button { model.addPreset() } label: { Image(systemName: "plus") }
+              .buttonStyle(.borderless)
+              .help("Add a preset: a file or folder of guidance, kept where it is and read at every Make")
+            if let p = model.preset {
+              Button { NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: p.path)]) } label: { Image(systemName: "folder") }
+                .buttonStyle(.borderless).help("Show the preset in Finder")
+              if !p.builtIn {
+                Button { model.removePreset(p) } label: { Image(systemName: "minus") }
+                  .buttonStyle(.borderless).help("Take it off the list; its files stay")
+              }
+            }
+          }
+          Text(presetLine).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
     }
+  }
+
+  private var presetLine: String {
+    guard let name = model.brief.preset else {
+      return "Studio's own rules: the template's numbers, fast, no agent."
+    }
+    guard let p = model.preset else { return "\(name) isn't in your presets any more." }
+    if p.holds.isEmpty { return "Its files are gone from \(p.path)." }
+    return "Claude Code directs, following \(p.holds), read fresh at every Make."
   }
 }
 
@@ -1085,7 +1215,7 @@ struct DeskResultView: View {
             VStack(alignment: .leading, spacing: 4) {
               Text("THE IDEA").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
               Text(result.idea).font(.system(size: 14, weight: .medium))
-              Text("\(result.shape) · \(String(format: "%.1f", Double(result.lengthMs) / 1000)) s · every cut on the beat")
+              Text("\(result.shape) · \(String(format: "%.1f", Double(result.lengthMs) / 1000)) s · \(result.directedBy.map { "directed by \($0)" } ?? "every cut on the beat")")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             }
           }
@@ -1095,6 +1225,10 @@ struct DeskResultView: View {
               NSWorkspace.shared.open(result.film.deletingLastPathComponent().appending(path: "score.md"))
             }
             .help("The video template's hand-over: the idea, the shape, every beat and how long it is, and the timing pass that is yours")
+            if let notes = result.directorNotes {
+              Button("Director's notes") { NSWorkspace.shared.open(notes) }
+                .help("What \(result.directedBy ?? "the director") changed from Studio's draft, and why")
+            }
           }
           .controlSize(.regular)
           if !result.notes.isEmpty {

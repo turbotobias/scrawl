@@ -62,11 +62,42 @@ energy. Then it applies the video template (`~/.claude/skills/video-template`):
 What it cannot judge is in `score.md` under "Yours to do": watch it at normal speed and mark each
 beat. Change the words or the length and press Make again.
 
+## Presets
+
+A preset is a guide for making films, and with one chosen Claude Code directs the film by it. A
+preset is a file or a folder: the video template skill with its references, a style guide, a brand
+book, notes on what your films are for, a folder of example frames. Studio keeps where it is, never
+a copy, so every Make reads it as it is then. When the video template changes, the next film follows.
+
+**Video template** is built in when Claude Code has the skill (`~/.claude/skills/video-template`).
+Add your own with the **+** beside Preset on the desk or `scrawl film preset add NAME PATH`. The list
+is `film-presets.json` beside Scrawl's config, and it holds names and paths only.
+
+With a preset, Make:
+
+1. Drafts the film by Studio's rules, as without one: `score.md`, `score.json`, `read.json`.
+2. Runs `claude -p` in the film's folder. It gets the preset (where to start in a folder and every
+   file in it), your words as the brief, what Studio read, the draft, and the form of
+   `score.json`. It can read, write in the folder, and run `scrawl film` and `ffmpeg`. It has no
+   MCP servers and keeps no session.
+3. The director rewrites `score.json` and renders it with `scrawl film make . --score score.json`.
+   That command checks the score first: shots out of order, a piece past a clip's end, a card too
+   short to read. It looks at frames, renders again if it needs to (three renders at most), and
+   writes `director.md`: what it changed and why, and what a person still has to judge.
+4. The button shows what it is doing ("Reading SKILL.md", "Rendering the director's cut"). When it
+   can't finish (Claude Code not signed in, no `claude`, 20 minutes gone), the film is made from
+   Studio's own draft and the notes say why.
+
+With a preset your words can be anything a director would take: the idea, who it is for, what to
+show, how long, how it ends. Studio's rules read them line by line; the director reads them as a
+brief. `SCRAWL_FILM_AGENT` names another command and `SCRAWL_FILM_MODEL` a model.
+
 ## Code
 
 | What | Where |
 |---|---|
-| Reading, scoring, the plan, `score.md` | `src/studio/film.rs` |
+| Reading, scoring, the plan, `score.md`, checking a score | `src/studio/film.rs` |
+| Presets and the director | `src/studio/director.rs` |
 | The renderer (one composition, Core Animation for cards, pictures and captions) | `helper/Film.swift` |
 | The desk and the hosted editor | `helper/StudioApp.swift`, `helper/Studio.swift` |
 | `scrawl film …` | `src/main.rs` (`FilmCommand`) |

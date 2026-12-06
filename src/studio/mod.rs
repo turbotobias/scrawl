@@ -18,6 +18,7 @@
 
 pub mod cursor;
 pub mod describe;
+pub mod director;
 pub mod editor;
 pub mod environment;
 pub mod film;

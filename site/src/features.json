@@ -985,6 +985,17 @@
       "note": "~/Applications/Scrawl Studio.app, installed beside Scrawl. Films are folders in ~/Movies/Scrawl Studio (brief.json, score.md, film.mp4). scrawl film new | add | score | make | render | list | recordings | open does the same from a shell.",
       "docs": ["README.md#scrawl-studio", "docs/studio-app.md"]
     },
+    {
+      "id": "studio-presets",
+      "group": "export",
+      "name": "Scrawl Studio presets",
+      "says": "Choose a guide for the film (the video template, built in, or any file or folder you add: a style guide, a brand book, notes) and Claude Code directs it: it reads the guide and your words, rewrites Studio's draft score, renders it, looks at the frames and writes down what it changed; the guide is kept where it lives, so when it changes the next film follows.",
+      "status": "main",
+      "platforms": ["mac"],
+      "added": "2026-12-06",
+      "note": "The desk's Preset row; scrawl film presets | preset add NAME PATH | preset remove NAME; scrawl film new --preset NAME; scrawl film make FILM --score score.json renders an edited score. Needs Claude Code signed in; without it the film is Studio's own cut and says why.",
+      "docs": ["README.md#scrawl-studio", "docs/studio-app.md"]
+    },
 
     {
       "id": "mac-download",

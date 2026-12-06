@@ -29,6 +29,11 @@ This clip is one, made from an 8-second capture and five lines.
 
 <a href="docs/fork/studio-app.mp4"><img src="docs/fork/studio-app.webp" width="100%" alt="A film Scrawl Studio made: the finished checkout with the title over it, three short lines on paper cards, then the capture punched in on the Pay button and the name"></a>
 
+**Presets.** Pick a guide and Claude Code directs the film by it: the video template, or any file or
+folder you add. Studio keeps a reference, so when the guide changes the next film follows.
+
+<img src="docs/fork/studio-desk.webp" width="380" alt="Scrawl Studio's desk: a brief in plain words, a capture, frame, length, look, the Preset set to Video template (Claude Code directs, following SKILL.md and 59 more files, read fresh at every Make) and the Make button">
+
 **Hear yourself.** The capsule shows your voice and words as you talk, whichever engine
 transcribes, so a dead mic is obvious.
 
@@ -925,6 +930,12 @@ the beat, writes music for it and renders an MP4. Each film is a folder in `~/Mo
 with the brief, the film and `score.md`: the idea, the shape drawn, every beat with why it is that
 long, and a table for you to mark each beat too fast, right or too slow.
 
+**Presets.** A preset is a guide that Claude Code follows to direct the film: the video template
+(built in when Claude Code has the skill), or any file or folder you add, such as a style guide, a
+brand book or your notes. Studio keeps a reference, never a copy, so a change to the guide reaches
+the next film. With a preset, Make drafts the film by Studio's rules, then the director rewrites the
+score by the guide and your words, renders it, looks at it, and writes `director.md`.
+
 ```sh
 scrawl film new latest --words "Scrawl Studio makes the video for you.
 Record a scroll
@@ -934,6 +945,9 @@ scrawl film add FILM clip.mov logo.png song.m4a # more things to use
 scrawl film score FILM                           # the plan alone: score.md
 scrawl film make FILM                            # plan and render: film.mp4
 scrawl film open latest                          # the desk, with the capture on a new film
+scrawl film presets                              # the guides a film can be directed by
+scrawl film preset add "Our brand" ~/Documents/brand  # a file or folder, kept where it is
+scrawl film new latest --preset "Video template" --words "a 20 s launch clip; end on the price"
 ```
 
 ## Keeping captures small

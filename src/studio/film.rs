@@ -137,6 +137,10 @@ pub struct Brief {
     pub look: Wallpaper,
     pub materials: Vec<Material>,
     pub created_ms: u64,
+    /// The preset that directs the film (`director::presets`): a guide an agent follows to
+    /// rewrite Studio's own score. None: Studio's rules alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
 }
 
 impl Default for Brief {
@@ -149,6 +153,7 @@ impl Default for Brief {
             look: Wallpaper::Dusk,
             materials: Vec::new(),
             created_ms: crate::now_epoch_ms(),
+            preset: None,
         }
     }
 }
@@ -2343,10 +2348,31 @@ pub struct Made {
     pub rows: Vec<Row>,
     pub break_ms: Option<u64>,
     pub shape: &'static str,
+    /// The preset that directed it, and its director's notes (`director.md`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directed_by: Option<Directed>,
 }
 
-/// Reads the brief, scores it and writes `score.md` and `film.json` (no rendering).
-pub fn compose(dir: &Path, say: &mut dyn FnMut(&str)) -> Result<(Score, FilmPlan)> {
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Directed {
+    pub preset: String,
+    /// `director.md`, when the director wrote one.
+    pub notes: Option<PathBuf>,
+}
+
+/// Studio's score as data, beside `score.md`: what a director (an agent, a person) rewrites and
+/// `make --score` renders.
+pub const SCORE_JSON: &str = "score.json";
+/// What Studio read from the materials, for whoever rewrites the score.
+pub const READ_JSON: &str = "read.json";
+/// Set while a director works on a film: its own `scrawl film make` runs Studio's rules and
+/// never starts another director.
+pub const DIRECTING: &str = "SCRAWL_FILM_DIRECTING";
+
+/// Reads the brief and scores it by Studio's rules: writes `score.md`, `score.json` and
+/// `read.json`, and renders nothing.
+pub fn draft(dir: &Path, say: &mut dyn FnMut(&str)) -> Result<(Brief, Read, Score)> {
     let brief = Brief::load(dir)?;
     let read = read(dir, &brief, say);
     say("Finding the idea and drawing the shape");
@@ -2355,30 +2381,322 @@ pub fn compose(dir: &Path, say: &mut dyn FnMut(&str)) -> Result<(Score, FilmPlan
         .notes
         .extend(read.skipped.iter().map(|s| format!("Could not read {s}")));
     std::fs::write(dir.join(SCORE), score_md(&score, &brief))?;
-    say("Preparing the shots");
-    let plan = prepare(dir, &brief, &read, &score, say)?;
-    std::fs::write(dir.join(PLAN), serde_json::to_vec_pretty(&plan)?)?;
-    Ok((score, plan))
+    std::fs::write(dir.join(SCORE_JSON), serde_json::to_vec_pretty(&score)?)?;
+    std::fs::write(
+        dir.join(READ_JSON),
+        serde_json::to_vec_pretty(&read_summary(&brief, &read))?,
+    )?;
+    Ok((brief, read, score))
 }
 
-/// Makes the film: reads, scores, prepares the shots and the sound, and renders `film.mp4`.
-pub fn make(dir: &Path, say: &mut dyn FnMut(&str), progress: &mut dyn FnMut(f32)) -> Result<Made> {
-    let (score, plan) = compose(dir, say)?;
+/// What was read, as data: the words sorted, each material by its index in the brief with what
+/// it holds (a recording's story and when someone speaks in it, a clip's liveliest stretch, a
+/// song's tempo and bars).
+pub fn read_summary(brief: &Brief, read: &Read) -> serde_json::Value {
+    use serde_json::json;
+    let w = &read.words;
+    let mut materials: Vec<serde_json::Value> = brief
+        .materials
+        .iter()
+        .enumerate()
+        .map(|(index, m)| json!({ "index": index, "kind": m.kind, "path": m.path, "read": false }))
+        .collect();
+    for footage in &read.footage {
+        let (index, value) = match footage {
+            Footage::Recording(r) => (
+                r.material,
+                json!({
+                    "title": r.title,
+                    "durationMs": r.duration_ms,
+                    "story": {
+                        "lengthMs": r.story.length_ms(),
+                        "segments": r.story.segments,
+                        "beats": r.story.beats,
+                    },
+                    "speechInStoryTimeMs": r.speech,
+                }),
+            ),
+            Footage::Video(v) => {
+                let (from, to) = liveliest(&v.motion, v.duration_ms, 2_000);
+                (
+                    v.material,
+                    json!({ "name": v.name, "durationMs": v.duration_ms, "liveliestMs": [from, to], "motionPeak": peak(&v.motion) }),
+                )
+            }
+            Footage::Picture(p) => (p.material, json!({ "name": p.name })),
+        };
+        if let Some(slot) = materials.get_mut(index)
+            && let (Some(slot), Some(value)) = (slot.as_object_mut(), value.as_object())
+        {
+            slot.extend(value.clone());
+            slot.insert("read".into(), json!(true));
+        }
+    }
+    if let Some(song) = &read.song
+        && let Some(slot) = materials
+            .get_mut(song.material)
+            .and_then(|m| m.as_object_mut())
+    {
+        slot.extend([
+            ("name".into(), json!(song.name)),
+            ("durationMs".into(), json!(song.duration_ms)),
+            ("tempo".into(), json!(song.tempo)),
+            ("firstBeatMs".into(), json!(song.first_beat_ms)),
+            ("energyPerBar".into(), json!(song.energy)),
+            ("read".into(), json!(true)),
+        ]);
+    }
+    json!({
+        "words": {
+            "idea": w.idea,
+            "title": w.title,
+            "lines": w.lines,
+            "ask": w.ask,
+            "name": w.name,
+            "music": w.music,
+            "look": w.look,
+        },
+        "lengthAsked": brief.length_s,
+        "frame": brief.frame,
+        "loops": brief.loops,
+        "look": brief.look,
+        "materials": materials,
+        "skipped": read.skipped,
+    })
+}
+
+/// Checks a score against what was read, and puts its length and order right. The first list
+/// would break the film; the second goes into its notes.
+pub fn check_score(brief: &Brief, read: &Read, score: &mut Score) -> (Vec<String>, Vec<String>) {
+    let mut fatal = Vec::new();
+    let mut warn = Vec::new();
+    score.shots.sort_by_key(|p| p.at_ms);
+    score.captions.sort_by_key(|c| c.at_ms);
+    let footage = |material: usize| {
+        read.footage.iter().find(|f| match f {
+            Footage::Recording(r) => r.material == material,
+            Footage::Video(v) => v.material == material,
+            Footage::Picture(p) => p.material == material,
+        })
+    };
+    let mut end = 0u64;
+    for (i, placed) in score.shots.iter().enumerate() {
+        let n = i + 1;
+        if placed.length_ms == 0 {
+            fatal.push(format!("shot {n} has no length"));
+        }
+        if placed.at_ms + 1 < end {
+            fatal.push(format!(
+                "shot {n} at {} ms starts before shot {} ends at {end} ms",
+                placed.at_ms,
+                n - 1
+            ));
+        } else if placed.at_ms > end + 1 {
+            warn.push(format!(
+                "Shot {n} starts {} ms after the one before: the look's colours show between them.",
+                placed.at_ms - end
+            ));
+        }
+        end = end.max(placed.at_ms + placed.length_ms);
+        match &placed.shot {
+            Shot::Card { text, set } => {
+                if text.trim().is_empty() {
+                    fatal.push(format!("shot {n} is a card with no words"));
+                }
+                let need = if *set == Type::Title {
+                    title_ms(text)
+                } else {
+                    read_ms(text)
+                };
+                if placed.length_ms + 50 < need {
+                    warn.push(format!(
+                        "The card {} is up {}; its {} words need {}.",
+                        quote(text),
+                        secs(placed.length_ms),
+                        word_count(text),
+                        secs(need)
+                    ));
+                }
+            }
+            Shot::Recording { material, segments } => {
+                match footage(*material) {
+                    Some(Footage::Recording(r)) => {
+                        let pieces: u64 = segments.iter().map(|s| s.length_ms).sum();
+                        if segments.is_empty() {
+                            fatal.push(format!("shot {n} plays no piece of the recording"));
+                        } else if pieces.abs_diff(placed.length_ms) > 40 {
+                            warn.push(format!("Shot {n}'s pieces last {}, the shot {}: the shot follows the pieces.", secs(pieces), secs(placed.length_ms)));
+                        }
+                        if let Some(s) = segments
+                            .iter()
+                            .find(|s| s.to_ms > r.duration_ms + 100 || s.from_ms > s.to_ms)
+                        {
+                            fatal.push(format!(
+                                "shot {n} plays {}..{} ms of a {} ms recording",
+                                s.from_ms, s.to_ms, r.duration_ms
+                            ));
+                        }
+                    }
+                    _ => fatal.push(format!(
+                        "shot {n} plays material {material}, which is not a recording"
+                    )),
+                }
+            }
+            Shot::Clip {
+                material,
+                from_ms,
+                to_ms,
+            } => match footage(*material) {
+                Some(Footage::Video(v)) => {
+                    if from_ms > to_ms || *to_ms > v.duration_ms + 100 {
+                        fatal.push(format!(
+                            "shot {n} plays {from_ms}..{to_ms} ms of a {} ms clip",
+                            v.duration_ms
+                        ));
+                    }
+                }
+                _ => fatal.push(format!(
+                    "shot {n} plays material {material}, which is not a clip"
+                )),
+            },
+            Shot::Picture {
+                material, frame_of, ..
+            } => match (footage(*material), frame_of) {
+                (Some(Footage::Picture(_)), None) | (Some(Footage::Recording(_)), Some(_)) => {}
+                (Some(Footage::Recording(_)), None) => fatal.push(format!(
+                    "shot {n} shows recording {material} as a picture without frameOf"
+                )),
+                _ => fatal.push(format!(
+                    "shot {n} shows material {material}, which is not a picture"
+                )),
+            },
+            Shot::Empty => {}
+        }
+    }
+    // A recording shot lasts as long as its pieces: they are what is rendered.
+    let mut at = 0;
+    for placed in &mut score.shots {
+        if let Shot::Recording { segments, .. } = &placed.shot {
+            let pieces: u64 = segments.iter().map(|s| s.length_ms).sum();
+            if pieces > 0 {
+                placed.length_ms = pieces;
+            }
+        }
+        placed.at_ms = placed.at_ms.max(at);
+        at = placed.at_ms + placed.length_ms;
+    }
+    score.length_ms = at;
+    if score.shots.is_empty() {
+        fatal.push("there are no shots".into());
+    }
+    for c in &score.captions {
+        if c.at_ms + c.length_ms > score.length_ms + 40 {
+            warn.push(format!("The caption {} runs past the end.", quote(&c.text)));
+        }
+        if c.length_ms + 50 < read_ms(&c.text) {
+            warn.push(format!(
+                "The caption {} is up {}; it needs {}.",
+                quote(&c.text),
+                secs(c.length_ms),
+                secs(read_ms(&c.text))
+            ));
+        }
+    }
+    if let Some(b) = score.break_ms
+        && b >= score.length_ms
+    {
+        warn.push("The break is after the end; the music drops nowhere.".into());
+        score.break_ms = None;
+    }
+    if score.song_offset_ms.is_some() && read.song.is_none() {
+        score.song_offset_ms = None;
+    }
+    if !(40.0..=220.0).contains(&score.tempo) {
+        fatal.push(format!("a tempo of {} BPM", score.tempo));
+    }
+    score.frame = brief.frame;
+    (fatal, warn)
+}
+
+/// Makes the film from a score: checks it, writes `score.md` and `score.json`, prepares the
+/// shots and the music, and renders.
+pub fn make_score(
+    dir: &Path,
+    brief: &Brief,
+    read: &Read,
+    mut score: Score,
+    say: &mut dyn FnMut(&str),
+    progress: &mut dyn FnMut(f32),
+) -> Result<Made> {
+    let (fatal, warnings) = check_score(brief, read, &mut score);
+    if !fatal.is_empty() {
+        bail!("The score can't be made:\n- {}", fatal.join("\n- "));
+    }
+    score.notes.extend(warnings);
+    std::fs::write(dir.join(SCORE), score_md(&score, brief))?;
+    std::fs::write(dir.join(SCORE_JSON), serde_json::to_vec_pretty(&score)?)?;
+    say("Preparing the shots");
+    let plan = prepare(dir, brief, read, &score, say)?;
+    std::fs::write(dir.join(PLAN), serde_json::to_vec_pretty(&plan)?)?;
     if plan.shots.is_empty() {
         bail!("Nothing to make a film from yet: drop something in, or write a few words");
     }
     say("Rendering the film");
     render(dir, &plan, progress)?;
-    Ok(Made {
-        film: dir.join(FILM),
-        score: dir.join(SCORE),
-        length_ms: score.length_ms,
-        shape: score.shape.name(),
-        break_ms: score.break_ms,
-        rows: score.rows,
-        idea: score.idea,
-        notes: score.notes,
-    })
+    Ok(Made::of(dir, score))
+}
+
+/// Makes the film from a score in a file (a director's, a person's) instead of Studio's own.
+pub fn make_from(
+    dir: &Path,
+    score_path: &Path,
+    say: &mut dyn FnMut(&str),
+    progress: &mut dyn FnMut(f32),
+) -> Result<Made> {
+    let brief = Brief::load(dir)?;
+    let score: Score = serde_json::from_slice(
+        &std::fs::read(score_path)
+            .with_context(|| format!("Could not read {}", score_path.display()))?,
+    )
+    .with_context(|| {
+        format!(
+            "{} is not a score (the form of score.json)",
+            score_path.display()
+        )
+    })?;
+    let read = read(dir, &brief, say);
+    make_score(dir, &brief, &read, score, say, progress)
+}
+
+/// Makes the film: reads, scores, prepares the shots and the sound, and renders `film.mp4`.
+pub fn make(dir: &Path, say: &mut dyn FnMut(&str), progress: &mut dyn FnMut(f32)) -> Result<Made> {
+    let brief = Brief::load(dir)?;
+    if let Some(name) = brief.preset.as_deref()
+        && std::env::var_os(DIRECTING).is_none()
+    {
+        let preset = super::director::find(name).with_context(|| {
+            format!("No preset called {name:?}: `scrawl film presets` lists them")
+        })?;
+        return super::director::direct(dir, &preset, say, progress);
+    }
+    let (brief, read, score) = draft(dir, say)?;
+    make_score(dir, &brief, &read, score, say, progress)
+}
+
+impl Made {
+    pub fn of(dir: &Path, score: Score) -> Self {
+        Made {
+            film: dir.join(FILM),
+            score: dir.join(SCORE),
+            length_ms: score.length_ms,
+            shape: score.shape.name(),
+            break_ms: score.break_ms,
+            rows: score.rows,
+            idea: score.idea,
+            notes: score.notes,
+            directed_by: None,
+        }
+    }
 }
 
 /// Renders `film.json` as it is (after an agent or a person changed it).

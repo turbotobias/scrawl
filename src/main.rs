@@ -195,18 +195,40 @@ enum FilmCommand {
         /// The cards' colours: dusk, ocean, mint, graphite or paper.
         #[arg(long)]
         look: Option<String>,
+        /// A preset to direct it (`scrawl film presets`): Claude Code follows it to rewrite
+        /// Studio's own score.
+        #[arg(long)]
+        preset: Option<String>,
     },
     /// Add things to a film.
-    Add { film: PathBuf, materials: Vec<PathBuf> },
-    /// Read the film's brief and write its score (`score.md`): the idea, the shape, every beat
-    /// with its computed length. Nothing is rendered.
+    Add {
+        film: PathBuf,
+        materials: Vec<PathBuf>,
+    },
+    /// Read the film's brief and write its score by Studio's rules: `score.md` (the idea, the
+    /// shape, every beat with its computed length), `score.json` and `read.json`. Nothing is
+    /// rendered.
     Score { film: PathBuf },
-    /// Make the film: the score, each recording in its Studio look, the music, `film.mp4`.
+    /// Make the film: the score (directed by the brief's preset, if it has one), each recording
+    /// in its Studio look, the music, `film.mp4`.
     Make {
         film: PathBuf,
+        /// Make it from this score (the form of `score.json`) instead of writing one.
+        #[arg(long)]
+        score: Option<PathBuf>,
         /// JSON lines (`say`, `progress`, `done`, `error`), for Scrawl Studio.
         #[arg(long)]
         json: bool,
+    },
+    /// The presets a film can be directed by: guides kept where they live, read at each Make.
+    Presets {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or remove a preset.
+    Preset {
+        #[command(subcommand)]
+        command: PresetCommand,
     },
     /// Render `film.json` as it is, after it was changed by hand or by an agent.
     Render {
@@ -228,6 +250,15 @@ enum FilmCommand {
     },
     /// Open Scrawl Studio, with these things in a new film (none: its desk).
     Open { materials: Vec<PathBuf> },
+}
+
+#[derive(Debug, Subcommand)]
+enum PresetCommand {
+    /// A preset that refers to a file or folder where it is (never copied): a skill, a style
+    /// guide, a brand book. The same name points it somewhere else.
+    Add { name: String, path: PathBuf },
+    /// Take a preset off the list; its files stay.
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -961,6 +992,7 @@ enum Command {
 const SKILL: &str = include_str!("../skills/scrawl/SKILL.md");
 
 fn film_command(command: FilmCommand) -> Result<()> {
+    use studio::director as film_director;
     use studio::film;
     let resolve = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
         paths
@@ -988,7 +1020,18 @@ fn film_command(command: FilmCommand) -> Result<()> {
             frame,
             loops,
             look,
+            preset,
         } => {
+            let preset = match preset {
+                Some(name) => Some(
+                    film_director::find(&name)
+                        .with_context(|| {
+                            format!("No preset called {name:?}: `scrawl film presets` lists them")
+                        })?
+                        .name,
+                ),
+                None => None,
+            };
             let frame = match frame.to_lowercase().as_str() {
                 "wide" | "16:9" => film::Frame::Wide,
                 "tall" | "vertical" | "9:16" => film::Frame::Tall,
@@ -1001,7 +1044,9 @@ fn film_command(command: FilmCommand) -> Result<()> {
                 Some("mint") => studio::Wallpaper::Mint,
                 Some("graphite") => studio::Wallpaper::Graphite,
                 Some("paper") => studio::Wallpaper::Paper,
-                Some(other) => anyhow::bail!("No look called {other:?}: dusk, ocean, mint, graphite or paper"),
+                Some(other) => {
+                    anyhow::bail!("No look called {other:?}: dusk, ocean, mint, graphite or paper")
+                }
             };
             let brief = film::Brief {
                 words,
@@ -1009,6 +1054,7 @@ fn film_command(command: FilmCommand) -> Result<()> {
                 frame,
                 loops,
                 look,
+                preset,
                 ..film::Brief::default()
             };
             let dir = film::create(&film::films_dir(), &brief)?;
@@ -1018,38 +1064,46 @@ fn film_command(command: FilmCommand) -> Result<()> {
             println!("{}", dir.display());
             Ok(())
         }
-        FilmCommand::Add { film: dir, materials } => {
+        FilmCommand::Add {
+            film: dir,
+            materials,
+        } => {
             for line in film::add(&dir, &resolve(materials))? {
                 println!("{line}");
             }
             Ok(())
         }
         FilmCommand::Score { film: dir } => {
-            let brief = film::Brief::load(&dir)?;
-            let read = film::read(&dir, &brief, &mut |line| eprintln!("{line}"));
-            let mut score = film::score(&brief, &read);
-            score.notes.extend(read.skipped.iter().map(|s| format!("Could not read {s}")));
+            let (_, _, score) = film::draft(&dir, &mut |line| eprintln!("{line}"))?;
             let path = dir.join(film::SCORE);
-            std::fs::write(&path, film::score_md(&score, &brief))?;
             println!(
                 "{} · {} · {:.1} s · {} beats · break {}",
                 path.display(),
                 score.shape_name(),
                 score.length_ms as f64 / 1_000.0,
                 score.rows.len(),
-                score.break_ms.map_or("none".into(), |b| format!("at {:.1} s", b as f64 / 1_000.0))
+                score
+                    .break_ms
+                    .map_or("none".into(), |b| format!("at {:.1} s", b as f64 / 1_000.0))
             );
             Ok(())
         }
-        FilmCommand::Make { film: dir, json } => {
+        FilmCommand::Make {
+            film: dir,
+            score,
+            json,
+        } => {
+            let make = |say: &mut dyn FnMut(&str), progress: &mut dyn FnMut(f32)| match &score {
+                Some(score) => film::make_from(&dir, score, say, progress),
+                None => film::make(&dir, say, progress),
+            };
             let made = if json {
-                film::make(
-                    &dir,
+                make(
                     &mut |line| json_line(serde_json::json!({ "say": line })),
                     &mut |p| json_line(serde_json::json!({ "progress": p })),
                 )
             } else {
-                film::make(&dir, &mut |line| eprintln!("{line}"), &mut |_| {})
+                make(&mut |line| eprintln!("{line}"), &mut |_| {})
             };
             match (made, json) {
                 (Ok(made), true) => {
@@ -1057,7 +1111,12 @@ fn film_command(command: FilmCommand) -> Result<()> {
                     Ok(())
                 }
                 (Ok(made), false) => {
-                    println!("{} · {:.1} s · score: {}", made.film.display(), made.length_ms as f64 / 1_000.0, made.score.display());
+                    println!(
+                        "{} · {:.1} s · score: {}",
+                        made.film.display(),
+                        made.length_ms as f64 / 1_000.0,
+                        made.score.display()
+                    );
                     for note in made.notes {
                         eprintln!("{note}");
                     }
@@ -1072,16 +1131,21 @@ fn film_command(command: FilmCommand) -> Result<()> {
         }
         FilmCommand::Render { film: dir, json } => {
             let plan: film::FilmPlan = serde_json::from_slice(
-                &std::fs::read(dir.join(film::PLAN)).context("No film.json: make the film first")?,
+                &std::fs::read(dir.join(film::PLAN))
+                    .context("No film.json: make the film first")?,
             )?;
             let result = if json {
-                film::render(&dir, &plan, &mut |p| json_line(serde_json::json!({ "progress": p })))
+                film::render(&dir, &plan, &mut |p| {
+                    json_line(serde_json::json!({ "progress": p }))
+                })
             } else {
                 film::render(&dir, &plan, &mut |_| {})
             };
             match (result, json) {
                 (Ok(()), true) => {
-                    json_line(serde_json::json!({ "done": { "film": dir.join(film::FILM), "lengthMs": plan.length_ms } }));
+                    json_line(
+                        serde_json::json!({ "done": { "film": dir.join(film::FILM), "lengthMs": plan.length_ms } }),
+                    );
                     Ok(())
                 }
                 (Ok(()), false) => {
@@ -1101,7 +1165,16 @@ fn film_command(command: FilmCommand) -> Result<()> {
                 println!("{}", serde_json::to_string(&films)?);
             } else {
                 for f in films {
-                    println!("{} · {}{}", f.path.display(), f.title, if f.film.is_some() { "" } else { " (not made yet)" });
+                    println!(
+                        "{} · {}{}",
+                        f.path.display(),
+                        f.title,
+                        if f.film.is_some() {
+                            ""
+                        } else {
+                            " (not made yet)"
+                        }
+                    );
                 }
             }
             Ok(())
@@ -1112,7 +1185,12 @@ fn film_command(command: FilmCommand) -> Result<()> {
                 println!("{}", serde_json::to_string(&recent)?);
             } else {
                 for r in recent {
-                    println!("{} · {} · {:.0} s", r.path, r.title, r.duration_ms as f64 / 1_000.0);
+                    println!(
+                        "{} · {} · {:.0} s",
+                        r.path,
+                        r.title,
+                        r.duration_ms as f64 / 1_000.0
+                    );
                 }
             }
             Ok(())
@@ -1121,6 +1199,50 @@ fn film_command(command: FilmCommand) -> Result<()> {
             helper::open_windows_from_shell(false);
             studio::open_studio_app(&resolve(materials))
         }
+        FilmCommand::Presets { json } => {
+            let presets = film_director::presets();
+            if json {
+                println!("{}", serde_json::to_string(&presets)?);
+            } else if presets.is_empty() {
+                println!("No presets: `scrawl film preset add NAME PATH` adds one");
+            } else {
+                for p in presets {
+                    let holds = if p.holds.is_empty() {
+                        "missing".to_string()
+                    } else {
+                        p.holds
+                    };
+                    println!(
+                        "{} · {} · {}{}",
+                        p.name,
+                        p.path.display(),
+                        holds,
+                        if p.built_in { " (built in)" } else { "" }
+                    );
+                }
+            }
+            Ok(())
+        }
+        FilmCommand::Preset { command } => match command {
+            PresetCommand::Add { name, path } => {
+                let preset = film_director::add(&name, &path)?;
+                println!(
+                    "{} · {} · {}",
+                    preset.name,
+                    preset.path.display(),
+                    preset.holds
+                );
+                Ok(())
+            }
+            PresetCommand::Remove { name } => {
+                if film_director::remove(&name)? {
+                    println!("Removed {name}");
+                    Ok(())
+                } else {
+                    anyhow::bail!("No preset of yours called {name:?}")
+                }
+            }
+        },
     }
 }
 
