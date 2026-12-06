@@ -2,6 +2,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
 import Metal
+import MetalKit
 import simd
 
 // Studio's environment: the picture (the camera's view of the recording, with the ink and the
@@ -76,6 +77,27 @@ extension ExportPlan {
       var sun: Float?
       /// World units in a metre.
       var metres: Float?
+      /// A photographed sky (`look::bake` measured its light).
+      var sky: SkyLook?
+      /// A scanned surface's maps.
+      var maps: Maps?
+      /// How far the floor reaches before the sky's own ground, metres.
+      var reach: Float?
+    }
+    struct SkyLook: Decodable {
+      var path: String
+      var scale: Float, cap: Float
+      var coneDir: [Float], cone: Float
+      var turn: Float
+      var sh: [[Float]]
+      var reach: Float, height: Float
+      var blur: Float
+    }
+    struct Maps: Decodable {
+      var base: String, normal: String, arm: String
+      /// World units one repeat covers.
+      var size: Float
+      var free: Bool
     }
     struct Particles: Decodable {
       var count: Int
@@ -90,7 +112,103 @@ extension ExportPlan {
       var vignette: Float
       var grain: Float
       var focus: Float
+      /// 0 neutral, 1 film.
+      var tone: Int?
     }
+  }
+}
+
+/// The skies and surface maps on the GPU, loaded once per file and kept: a sky is capped near
+/// its sun and scaled as its bake says (`look::bake::prepare`), so what the kernel samples is the
+/// light that is left after the sun became the key.
+enum LookTextures {
+  private static let lock = NSLock()
+  private static var kept: [String: MTLTexture] = [:]
+
+  static func sky(_ sky: ExportPlan.Environment.SkyLook, device: MTLDevice, queue: MTLCommandQueue) -> MTLTexture? {
+    let key = "\(sky.path)|\(sky.scale)|\(sky.cap)"
+    return keep(key) { loadSky(sky, device: device, queue: queue) }
+  }
+
+  static func map(_ path: String, srgb: Bool, device: MTLDevice) -> MTLTexture? {
+    keep("\(path)|\(srgb)") {
+      let loader = MTKTextureLoader(device: device)
+      return try? loader.newTexture(URL: URL(filePath: path), options: [
+        .SRGB: srgb,
+        .generateMipmaps: true,
+        .textureStorageMode: MTLStorageMode.private.rawValue,
+        .textureUsage: MTLTextureUsage([.shaderRead, .renderTarget]).rawValue,
+      ])
+    }
+  }
+
+  /// A 1×1 grey stand-in, for a kernel that needs something bound.
+  static func blank(device: MTLDevice) -> MTLTexture? {
+    keep("blank") {
+      let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
+      d.usage = [.shaderRead]
+      let t = device.makeTexture(descriptor: d)
+      var grey: [UInt8] = [128, 128, 255, 255]
+      t?.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &grey, bytesPerRow: 4)
+      return t
+    }
+  }
+
+  private static func keep(_ key: String, _ make: () -> MTLTexture?) -> MTLTexture? {
+    lock.lock()
+    defer { lock.unlock() }
+    if let t = kept[key] { return t }
+    guard let t = make() else { return nil }
+    kept[key] = t
+    return t
+  }
+
+  private static func loadSky(_ sky: ExportPlan.Environment.SkyLook, device: MTLDevice, queue: MTLCommandQueue) -> MTLTexture? {
+    guard let image = CIImage(contentsOf: URL(filePath: sky.path)) else { return nil }
+    let w = Int(image.extent.width), h = Int(image.extent.height)
+    guard w > 8, h > 4 else { return nil }
+    var texels = [Float](repeating: 0, count: w * h * 4)
+    let context = CIContext(options: [.workingColorSpace: EnvironmentRenderer.linear, .cacheIntermediates: false])
+    texels.withUnsafeMutableBytes { raw in
+      context.render(image, toBitmap: raw.baseAddress!, rowBytes: w * 16, bounds: image.extent, format: .RGBAf, colorSpace: EnvironmentRenderer.linear)
+    }
+    // Cap near the sun, then scale (row 0 is straight up; directions as `look::bake::direction`).
+    let cone = SIMD3<Float>(sky.coneDir.count == 3 ? sky.coneDir[0] : 0, sky.coneDir.count == 3 ? sky.coneDir[1] : 1, sky.coneDir.count == 3 ? sky.coneDir[2] : 0)
+    var half = [Float16](repeating: 0, count: w * h * 4)
+    for y in 0..<h {
+      let theta = (Float(y) + 0.5) / Float(h) * .pi
+      let (st, ct) = (sin(theta), cos(theta))
+      for x in 0..<w {
+        let phi = ((Float(x) + 0.5) / Float(w) - 0.5) * 2 * .pi
+        let i = (y * w + x) * 4
+        var c = SIMD3<Float>(texels[i], texels[i + 1], texels[i + 2])
+        if !(c.x.isFinite && c.y.isFinite && c.z.isFinite) { c = .zero }
+        let l = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z
+        if l > sky.cap {
+          let d = SIMD3<Float>(st * sin(phi), ct, -st * cos(phi))
+          if simd_dot(d, cone) >= sky.cone { c *= sky.cap / l }
+        }
+        c *= sky.scale
+        half[i] = Float16(min(c.x, 60000))
+        half[i + 1] = Float16(min(c.y, 60000))
+        half[i + 2] = Float16(min(c.z, 60000))
+        half[i + 3] = 1
+      }
+    }
+    let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: true)
+    d.usage = [.shaderRead, .renderTarget]
+    d.storageMode = .shared
+    guard let texture = device.makeTexture(descriptor: d) else { return nil }
+    half.withUnsafeBytes { raw in
+      texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: w * 8)
+    }
+    if let commands = queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder() {
+      blit.generateMipmaps(for: texture)
+      blit.endEncoding()
+      commands.commit()
+      commands.waitUntilCompleted()
+    }
+    return texture
   }
 }
 
@@ -177,6 +295,21 @@ final class EnvironmentRenderer: @unchecked Sendable {
     encoder.setTexture(texture, index: 0)
     encoder.setTexture(color, index: 1)
     encoder.setTexture(blur, index: 2)
+    let blank = LookTextures.blank(device: gpu.device)
+    let world = scene.world
+    let skyTexture = world.sky.flatMap { LookTextures.sky($0, device: gpu.device, queue: gpu.queue) }
+    let maps = world.maps.flatMap { m -> [MTLTexture]? in
+      guard let b = LookTextures.map(m.base, srgb: true, device: gpu.device),
+            let n = LookTextures.map(m.normal, srgb: false, device: gpu.device),
+            let a = LookTextures.map(m.arm, srgb: false, device: gpu.device) else { return nil }
+      return [b, n, a]
+    }
+    encoder.setTexture(skyTexture ?? blank, index: 3)
+    encoder.setTexture(maps?[0] ?? blank, index: 4)
+    encoder.setTexture(maps?[1] ?? blank, index: 5)
+    encoder.setTexture(maps?[2] ?? blank, index: 6)
+    uniforms[35] = SIMD4(skyTexture == nil ? 0 : 1, uniforms[35].y, uniforms[35].z, Float(skyTexture?.width ?? 1))
+    uniforms[36] = SIMD4(maps == nil ? 0 : 1, uniforms[36].y, uniforms[36].z, Float(maps?[0].width ?? 1))
     encoder.setBytes(&uniforms, length: uniforms.count * MemoryLayout<SIMD4<Float>>.stride, index: 0)
     let group = MTLSize(width: 8, height: 8, depth: 1)
     encoder.dispatchThreadgroups(MTLSize(width: (width + 7) / 8, height: (height + 7) / 8, depth: 1), threadsPerThreadgroup: group)
@@ -244,7 +377,7 @@ final class EnvironmentRenderer: @unchecked Sendable {
   }
 
   // The layout `environmentShader` reads: float4s, then six for each part from `partsAt`.
-  static let partsAt = 32
+  static let partsAt = 48
   static let maxParts = 16
 
   private func uniforms(ms: Double, levels: Int) -> [SIMD4<Float>] {
@@ -293,6 +426,20 @@ final class EnvironmentRenderer: @unchecked Sendable {
     u[25].y = s.world.hills ?? 0
     u[25].z = s.world.sun ?? 0
     u[25].w = max(0.1, s.world.metres ?? 5)
+    // The photographed sky's light and placing, a scanned floor's size, the tone curve. Whether
+    // each is drawn (x) is settled once its texture is loaded (`render`).
+    if let sky = s.world.sky {
+      for k in 0..<9 where k < sky.sh.count { u[26 + k] = f4(v(sky.sh[k]), 0) }
+      u[35] = SIMD4(0, sky.turn, sky.blur, 1)
+      u[37].x = sky.reach
+      u[37].y = sky.height
+    }
+    if let maps = s.world.maps {
+      u[36] = SIMD4(0, max(1e-3, maps.size), maps.free ? 1 : 0, 1)
+    }
+    u[37].z = max(0.1, s.world.reach ?? 4)
+    u[37].w = 1
+    u[38].x = Float(s.finish.tone ?? 0)
     for (i, part) in parts.enumerated() {
       let b = Self.partsAt + i * 6
       let axes = part.axes.count == 3 ? part.axes : [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
@@ -349,7 +496,7 @@ final class EnvironmentGPU: @unchecked Sendable {
     guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
       throw HelperError("No Metal device")
     }
-    let library = try device.makeLibrary(source: environmentShader, options: nil)
+    let library = try device.makeLibrary(source: lookShadeMSL + environmentShader, options: nil)
     guard let function = library.makeFunction(name: "environment") else { throw HelperError("The environment pass is missing") }
     self.device = device
     self.queue = queue
@@ -368,9 +515,35 @@ private let environmentShader = """
 #include <metal_stdlib>
 using namespace metal;
 
-constant int PARTS = 32;
+constant int PARTS = 48;
 constant float FAR = 400.0;
 constant float PI = 3.14159265;
+
+// The textures the kernel reads: the picture on the screen, a photographed sky (equirectangular,
+// already capped and scaled) and a scanned floor's maps; 1×1 stand-ins when there are none.
+struct Tex {
+  texture2d<float> pic;
+  texture2d<float> sky;
+  texture2d<float> base;
+  texture2d<float> nrm;
+  texture2d<float> arm;
+};
+
+// MARK: a photographed sky
+
+static bool skyOn(constant float4 *u) { return u[35].x > 0.5; }
+
+// The photographed sky along world direction `d`, blurred to mip `lod`.
+static float3 photo(constant float4 *u, Tex tx, float3 d, float lod) {
+  constexpr sampler s(s_address::repeat, t_address::clamp_to_edge, filter::linear, mip_filter::linear);
+  return tx.sky.sample(s, look_equirect_uv(look_turn(d, u[35].y)), level(lod)).rgb;
+}
+
+// Its light on a surface facing `n`, over π.
+static float3 skyAmbient(constant float4 *u, float3 n) {
+  return look_ambient(look_turn(n, u[35].y), u[26].xyz, u[27].xyz, u[28].xyz, u[29].xyz, u[30].xyz,
+                      u[31].xyz, u[32].xyz, u[33].xyz, u[34].xyz);
+}
 
 struct Part { float3 c, ax, ay, az, h, col; float r, bevel, rough, metal, casts, coat; };
 
@@ -583,7 +756,8 @@ static bool hills(constant float4 *u, float3 rd, float pixelAngle, thread float3
 }
 
 // The sky in direction `rd`; below the horizon in a void, a darker continuation.
-static float3 sky(constant float4 *u, float3 rd, float pixelAngle) {
+static float3 sky(constant float4 *u, Tex tx, float3 rd, float pixelAngle) {
+  if (skyOn(u)) return photo(u, tx, rd, u[35].z);
   if (rd.y < 0.0 && u[13].w < 0.5) {
     return mix(u[13].xyz, u[12].xyz, pow(-rd.y, 0.55)) * 0.55;
   }
@@ -594,7 +768,14 @@ static float3 sky(constant float4 *u, float3 rd, float pixelAngle) {
 
 // What a reflection sees: the sky (its glow, not the disc, which the highlight draws) and the
 // lit floor fading into the haze.
-static float3 surroundings(constant float4 *u, float3 r) {
+static float3 surroundings(constant float4 *u, Tex tx, float3 r, float rough) {
+  if (skyOn(u)) {
+    float lod = look_sky_lod(rough, u[35].w);
+    // A sky with a ground shows it below; one without has the floor running to its horizon.
+    if (r.y >= 0.0 || u[13].w < 0.5 || u[37].x > 0.0) return photo(u, tx, r, lod);
+    float3 floorLit = u[14].xyz * (skyAmbient(u, float3(0.0, 1.0, 0.0)) + u[5].xyz * max(0.0, sunDir(u).y));
+    return mix(u[13].xyz, floorLit, smoothstep(0.0, 0.25, -r.y));
+  }
   if (r.y >= 0.0 || u[13].w < 0.5) {
     float3 col;
     if (r.y >= 0.0 && hills(u, r, 0.01, col)) return col;
@@ -666,28 +847,12 @@ static float3 surface(constant float4 *u, float2 xz, float foot, thread float &r
 
 // MARK: light
 
-static float ggx(float noh, float a) {
-  float a2 = a * a;
-  float d = noh * noh * (a2 - 1.0) + 1.0;
-  return a2 / (PI * d * d);
-}
-static float smith(float nov, float nol, float rough) {
-  float k = (rough + 1.0) * (rough + 1.0) / 8.0;
-  return (nov / (nov * (1.0 - k) + k)) * (nol / (nol * (1.0 - k) + k));
-}
-static float3 schlick(float c, float3 f0) { return f0 + (1.0 - f0) * pow(1.0 - c, 5.0); }
-
-// One directional light on a surface: diffuse plus a GGX highlight.
+// One directional light on a surface: diffuse plus a GGX highlight (the look's, shared with
+// PaceMap: crates/look/src/shade.wgsl).
 static float3 direct(float3 n, float3 v, float3 l, float3 color, float3 diffuse, float3 f0, float rough) {
-  float nol = dot(n, l);
-  if (nol <= 0.0) return float3(0.0);
-  float nov = max(dot(n, v), 1e-3);
-  float3 h = normalize(l + v);
-  float a = max(rough * rough, 0.0025);
-  float3 f = schlick(max(0.0, dot(h, v)), f0);
-  float3 spec = ggx(max(0.0, dot(n, h)), a) * smith(nov, nol, rough) * f / (4.0 * nov * nol + 1e-4);
-  return color * nol * (diffuse * (1.0 - f) + spec * PI);
+  return look_direct(n, v, l, color, diffuse, f0, rough);
 }
+
 
 static float2 screenLocal(constant float4 *u, float3 p) {
   float3 d = p - u[16].xyz;
@@ -711,7 +876,7 @@ static float3 picture(texture2d<float> pic, float2 uv, float lod) {
 }
 
 // The screen's own light on a surface near it, coloured by the part of the picture facing it.
-static float3 spill(constant float4 *u, texture2d<float> pic, float3 p, float3 n) {
+static float3 spill(constant float4 *u, Tex tx, float3 p, float3 n) {
   float glow = u[5].w;
   if (glow <= 0.001) return float3(0.0);
   float3 L = u[16].xyz - p;
@@ -719,14 +884,14 @@ static float3 spill(constant float4 *u, texture2d<float> pic, float3 p, float3 n
   L *= rsqrt(d2);
   float a = max(0.0, dot(n, L)) * max(0.0, dot(u[19].xyz, -L));
   if (a <= 0.0) return float3(0.0);
-  float3 c = picture(pic, clamp(screenUV(u, p), 0.0, 1.0), max(0.0, u[11].w - 2.0));
+  float3 c = picture(tx.pic, clamp(screenUV(u, p), 0.0, 1.0), max(0.0, u[11].w - 2.0));
   float area = 4.0 * u[17].w * u[18].w;
   return glow * 1.8 * c * a * area / (3.14159 * d2 + area);
 }
 
 // A surface lit by the sun (with its shadow), the fill and rim lights, the sky above and the
 // ground's bounce below, reflecting its surroundings, under an optional clear coat.
-static float3 lit(constant float4 *u, texture2d<float> pic, float3 p, float3 n, float3 v,
+static float3 lit(constant float4 *u, Tex tx, float3 p, float3 n, float3 v,
                   float3 albedo, float rough, float metal, float coat, bool shadows, float occ) {
   float3 diffuse = albedo * (1.0 - metal);
   float3 f0 = mix(float3(0.04), albedo, metal);
@@ -737,32 +902,41 @@ static float3 lit(constant float4 *u, texture2d<float> pic, float3 p, float3 n, 
   float3 col = direct(n, v, sun, u[5].xyz * shadow, diffuse, f0, rough);
   col += direct(n, v, u[6].xyz, u[7].xyz, diffuse, f0, max(rough, 0.3));
   col += direct(n, v, u[8].xyz, u[9].xyz, diffuse, f0, max(rough, 0.25));
-  // The sky from above, the sunlit ground from below.
-  float3 bounce = u[14].xyz * (u[10].xyz * 0.5 + u[5].xyz * max(0.0, sun.y)) * 0.45;
-  float3 ambient = mix(bounce, u[10].xyz, 0.5 + 0.5 * n.y);
+  float3 ambient;
+  if (skyOn(u)) {
+    // The photographed sky's own light from every side.
+    ambient = skyAmbient(u, n);
+  } else {
+    // The sky from above, the sunlit ground from below.
+    float3 bounce = u[14].xyz * (u[10].xyz * 0.5 + u[5].xyz * max(0.0, sun.y)) * 0.45;
+    ambient = mix(bounce, u[10].xyz, 0.5 + 0.5 * n.y);
+  }
   float nov = max(dot(n, v), 1e-3);
-  float3 fr = f0 + (max(float3(1.0 - rough), f0) - f0) * pow(1.0 - nov, 5.0);
-  col += diffuse * ambient * occ * (1.0 - fr * 0.5);
+  float3 fr = look_reflectance(f0, rough, nov);
+  col += diffuse * ambient * occ * (1.0 - fr);
   float3 r = reflect(-v, n);
-  float3 seen = mix(surroundings(u, r), ambient, smoothstep(0.15, 0.85, rough));
+  // A photographed sky is blurred to the highlight's width; a painted one has no blur, so a
+  // rough surface sees the ambient instead.
+  float3 seen = skyOn(u) ? surroundings(u, tx, r, rough)
+                         : mix(surroundings(u, tx, r, rough), ambient, smoothstep(0.15, 0.85, rough));
   col += seen * fr * occ;
-  col += (diffuse + f0) * spill(u, pic, p, n);
+  col += (diffuse + f0) * spill(u, tx, p, n);
   if (coat > 0.001) {
     float fc = 0.04 + 0.96 * pow(1.0 - nov, 5.0);
     float3 glint = direct(n, v, sun, u[5].xyz * shadow, float3(0.0), float3(0.04), 0.06);
-    col = col * (1.0 - fc * coat) + coat * (surroundings(u, r) * fc * occ + glint);
+    col = col * (1.0 - fc * coat) + coat * (surroundings(u, tx, r, 0.06) * fc * occ + glint);
   }
   return col;
 }
 
 // The picture on the screen, the Dynamic Island over it, under glass.
-static float3 screenColor(constant float4 *u, texture2d<float> pic, float3 p, float3 n, float3 v, float foot) {
+static float3 screenColor(constant float4 *u, Tex tx, float3 p, float3 n, float3 v, float foot) {
   float cosv = max(0.0, dot(n, v));
   // Texels under one sample (a pixel holds `spp` of them), widened a little where the screen
   // turns away.
   float texels = u[23].z * foot / max(0.3, sqrt(cosv)) / sqrt(max(1.0, u[7].w));
   float lod = clamp(log2(max(texels, 1e-4)) - 0.25, 0.0, u[11].w);
-  float3 c = picture(pic, screenUV(u, p), lod);
+  float3 c = picture(tx.pic, screenUV(u, p), lod);
   if (u[24].z > 0.0) {
     float d = sdRect(screenLocal(u, p) - u[24].xy, u[24].zw, u[25].x);
     float inside = clamp(0.5 - d / max(foot, 1e-5), 0.0, 1.0);
@@ -771,19 +945,23 @@ static float3 screenColor(constant float4 *u, texture2d<float> pic, float3 p, fl
   float gloss = u[19].w;
   float fres = gloss * (0.04 + 0.96 * pow(1.0 - cosv, 5.0));
   float3 glint = direct(n, v, sunDir(u), u[5].xyz, float3(0.0), float3(0.04), 0.05) * gloss;
-  return c * (1.0 - fres) + surroundings(u, reflect(-v, n)) * fres + glint;
+  // A bright window behind the camera would wash the picture out, as it does a real phone's;
+  // a product shot flags it off: what the glass reflects is held under the screen's own white.
+  float3 seen = surroundings(u, tx, reflect(-v, n), 0.03);
+  seen *= min(1.0, 1.0 / max(look_luma(seen), 1e-4));
+  return c * (1.0 - fres) + seen * fres + glint;
 }
 
-static float3 shadeDevice(constant float4 *u, texture2d<float> pic, int i, float3 p, float3 rd, float foot, bool full) {
+static float3 shadeDevice(constant float4 *u, Tex tx, int i, float3 p, float3 rd, float foot, bool full) {
   Part part = getPart(u, i);
   float3 n = partNormal(part, p);
   float3 v = -rd;
   float occ = full ? occlusion(u, p + n * 0.001, n, 0.012) : 1.0;
-  float3 col = lit(u, pic, p, n, v, part.col, part.rough, part.metal, part.coat, full, occ);
+  float3 col = lit(u, tx, p, n, v, part.col, part.rough, part.metal, part.coat, full, occ);
   if (i == int(u[23].x) && dot(n, u[19].xyz) > 0.4) {
     float sd = sdRect(screenLocal(u, p), float2(u[17].w, u[18].w), u[16].w);
     float cover = clamp(0.5 - sd / max(foot, 1e-5), 0.0, 1.0);
-    if (cover > 0.0) col = mix(col, screenColor(u, pic, p, n, v, foot), cover);
+    if (cover > 0.0) col = mix(col, screenColor(u, tx, p, n, v, foot), cover);
   }
   return col;
 }
@@ -793,11 +971,43 @@ static float gridLines(float2 xz, float foot, float spacing, float width) {
   return lineMask(min(f.x, f.y), width, foot);
 }
 
-static float3 shadeFloor(constant float4 *u, texture2d<float> pic, float3 p, float3 rd, float t, float foot) {
+// A scanned surface at `xz` for a pixel `foot` wide: its colour, roughness, ambient occlusion and
+// bumps from its maps, at its real size. A grain's repeats are broken up by blending copies
+// shifted per patch of a slow noise (Quilez); boards and tiles repeat as they are.
+static float3 scanned(constant float4 *u, Tex tx, float2 xz, float foot, thread float &rough,
+                      thread float3 &n, thread float &ao) {
+  constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
+  float size = u[36].y;
+  float2 uv = xz / size;
+  float lod = max(0.0, log2(max(foot / size * u[36].w, 1e-6)));
+  float4 b, nm, a;
+  if (u[36].z > 0.5) {
+    float l = noise2(uv * 0.6) * 8.0;
+    float i = floor(l), f = fract(l);
+    float2 oa = sin(float2(3.0, 7.0) * i), ob = sin(float2(3.0, 7.0) * (i + 1.0));
+    float4 ba = tx.base.sample(s, uv + oa, level(lod)), bb = tx.base.sample(s, uv + ob, level(lod));
+    float w = smoothstep(0.2, 0.8, f - 0.1 * dot(ba.rgb - bb.rgb, float3(1.0)));
+    b = mix(ba, bb, w);
+    nm = mix(tx.nrm.sample(s, uv + oa, level(lod)), tx.nrm.sample(s, uv + ob, level(lod)), w);
+    a = mix(tx.arm.sample(s, uv + oa, level(lod)), tx.arm.sample(s, uv + ob, level(lod)), w);
+  } else {
+    b = tx.base.sample(s, uv, level(lod));
+    nm = tx.nrm.sample(s, uv, level(lod));
+    a = tx.arm.sample(s, uv, level(lod));
+  }
+  ao = a.r;
+  rough = clamp(a.g, 0.04, 1.0);
+  // The maps' up is -z: rows run down the picture as z grows.
+  n = look_normal_map(nm.rgb, float3(1.0, 0.0, 0.0), float3(0.0, 0.0, -1.0), float3(0.0, 1.0, 0.0), u[37].w);
+  return b.rgb;
+}
+
+static float3 shadeFloor(constant float4 *u, Tex tx, float3 p, float3 rd, float t, float foot) {
   float3 n = float3(0.0, 1.0, 0.0);
   float3 v = -rd;
   float rough;
-  float3 albedo = surface(u, p.xz, foot, rough);
+  float ao = 1.0;
+  float3 albedo = u[36].x > 0.5 ? scanned(u, tx, p.xz, foot, rough, n, ao) : surface(u, p.xz, foot, rough);
   float3 glow = float3(0.0);
   float grid = u[15].w;
   if (grid > 0.001) {
@@ -806,8 +1016,8 @@ static float3 shadeFloor(constant float4 *u, texture2d<float> pic, float3 p, flo
     glow = u[15].xyz * g * grid * 0.55;
   }
   bool near = t < 30.0;
-  float occ = near ? occlusion(u, p, n, 0.05) : 1.0;
-  float3 col = lit(u, pic, p, n, v, albedo, rough, 0.0, 0.0, near, occ) + glow;
+  float occ = (near ? occlusion(u, p, float3(0.0, 1.0, 0.0), 0.05) : 1.0) * ao;
+  float3 col = lit(u, tx, p, n, v, albedo, rough, 0.0, 0.0, near, occ) + glow;
   float reflect = u[14].w;
   if (reflect > 0.001 && near) {
     float k = reflect * mix(0.35, 1.0, pow(1.0 - max(0.0, v.y), 3.0));
@@ -815,7 +1025,7 @@ static float3 shadeFloor(constant float4 *u, texture2d<float> pic, float3 p, flo
     int hit;
     float tr = trace(u, p + n * 0.001, r, 30.0, hit);
     if (hit >= 0) {
-      float3 seen = shadeDevice(u, pic, hit, p + r * tr, r, foot * (t + tr) / max(t, 1e-3), false);
+      float3 seen = shadeDevice(u, tx, hit, p + r * tr, r, foot * (t + tr) / max(t, 1e-3), false);
       col = mix(col, seen, k * exp(-tr * (0.4 + rough * 6.0)));
     }
   }
@@ -843,7 +1053,7 @@ static float3 particles(constant float4 *u, float3 ro, float3 rd, float depth, f
   return u[20].xyz * acc * 1.4;
 }
 
-static float3 radiance(constant float4 *u, texture2d<float> pic, float3 ro, float3 rd, float pixelAngle, thread float &depth) {
+static float3 radiance(constant float4 *u, Tex tx, float3 ro, float3 rd, float pixelAngle, thread float &depth) {
   bool floorOn = u[13].w > 0.5;
   float tFloor = (floorOn && rd.y < -1e-6) ? -ro.y / rd.y : 1e9;
   int hit;
@@ -851,13 +1061,30 @@ static float3 radiance(constant float4 *u, texture2d<float> pic, float3 ro, floa
   float3 col;
   if (hit >= 0) {
     depth = t;
-    col = shadeDevice(u, pic, hit, ro + rd * t, rd, t * pixelAngle, true);
+    col = shadeDevice(u, tx, hit, ro + rd * t, rd, t * pixelAngle, true);
   } else if (tFloor < 1e8) {
     depth = min(tFloor, FAR);
     float3 p = ro + rd * tFloor;
     // A pixel's footprint grows as the floor turns away toward the horizon.
     float foot = tFloor * pixelAngle / max(0.004, -rd.y);
-    col = shadeFloor(u, pic, p, rd, tFloor, foot);
+    col = shadeFloor(u, tx, p, rd, tFloor, foot);
+    if (skyOn(u) && u[37].x > 0.0) {
+      // Past the floor's reach, the sky's own photographed ground, laid on the floor as it was
+      // under the camera; the world's shadows fall on it too.
+      float3 pm = p / u[25].w;
+      float own = 1.0 - smoothstep(u[37].z * 0.55, u[37].z, length(pm.xz));
+      if (own < 1.0) {
+        float3 ground = photo(u, tx, look_ground_dir(pm, rd, u[37].y, u[37].x), 1.0);
+        float3 sun = sunDir(u);
+        bool close = tFloor < 30.0;
+        float shade = (close && sun.y > 0.0) ? softShadow(u, p + float3(0.0, 0.002, 0.0), sun, mix(48.0, 5.0, u[4].w)) : 1.0;
+        float occ = close ? occlusion(u, p, float3(0.0, 1.0, 0.0), 0.05) : 1.0;
+        float a = look_luma(skyAmbient(u, float3(0.0, 1.0, 0.0)));
+        float k = look_luma(u[5].xyz) * max(sun.y, 0.0);
+        ground *= (a * occ + k * shade) / max(a + k, 1e-4);
+        col = mix(ground, col, own);
+      }
+    }
     // The air between: the floor fades into the haze with distance, all of it by the horizon.
     float metres = tFloor / u[25].w;
     float fog = u[12].w;
@@ -867,23 +1094,22 @@ static float3 radiance(constant float4 *u, texture2d<float> pic, float3 ro, floa
     col = mix(col, haze(u), clamp(air, 0.0, 1.0));
   } else {
     depth = FAR;
-    col = sky(u, rd, pixelAngle);
+    col = sky(u, tx, rd, pixelAngle);
   }
   return col + particles(u, ro, rd, depth, pixelAngle);
 }
 
-// Highlights roll off instead of clipping; everything up to 0.8 is left as it is, so the
-// picture on the screen keeps its colours.
-static float3 shoulder(float3 c) {
-  float3 over = max(c - 0.8, 0.0);
-  return min(c, 0.8) + 0.2 * (1.0 - exp(-over / 0.2));
-}
 
 kernel void environment(texture2d<float, access::sample> pic [[texture(0)]],
                         texture2d<float, access::write> color [[texture(1)]],
                         texture2d<float, access::write> blur [[texture(2)]],
+                        texture2d<float, access::sample> skyMap [[texture(3)]],
+                        texture2d<float, access::sample> base [[texture(4)]],
+                        texture2d<float, access::sample> nrm [[texture(5)]],
+                        texture2d<float, access::sample> arm [[texture(6)]],
                         constant float4 *u [[buffer(0)]],
                         uint2 gid [[thread_position_in_grid]]) {
+  Tex tx = { pic, skyMap, base, nrm, arm };
   float W = u[2].w, H = u[3].w;
   if (gid.x >= uint(W) || gid.y >= uint(H)) return;
   float tanHalf = u[0].w, aspect = u[1].w;
@@ -900,7 +1126,8 @@ kernel void environment(texture2d<float, access::sample> pic [[texture(0)]],
     float y = (2.0 * (float(gid.y) + j.y) / H - 1.0) * tanHalf;
     float3 rd = normalize(fwd + right * x + up * y);
     float d;
-    acc += shoulder(max(radiance(u, pic, eye, rd, pixelAngle, d) * u[9].w, 0.0));
+    // The look's tone curve (neutral keeps the screen's colours; film rolls off like film).
+    acc += look_tone(max(radiance(u, tx, eye, rd, pixelAngle, d) * u[9].w, 0.0), u[38].x);
     depth += d;
   }
   float3 col = acc / float(spp);

@@ -566,9 +566,7 @@ pub fn build(
         .map(|doc| doc.settings.environment)
         .filter(|env| env.on);
     let (width, height) = match studio {
-        Some(doc) if environment.is_some() => {
-            doc.settings.output.scene_size(crop_px.0, crop_px.1)
-        }
+        Some(doc) if environment.is_some() => doc.settings.output.scene_size(crop_px.0, crop_px.1),
         Some(doc) => {
             doc.settings
                 .output
@@ -714,9 +712,11 @@ pub fn build(
     let ink = ink::plan(bundle, video_px, layers);
     let sound = studio.and_then(|doc| sound_plan(source, bundle, doc, &zooms, (start_ms, end_ms)));
     let (audio, audio_start, audio_length) = match (&sound, &source.audio) {
-        (Some(sound), _) if story.is_some() => {
-            (Some(sound.mix_path()), 0, story.map_or(0, |s| s.length_ms()))
-        }
+        (Some(sound), _) if story.is_some() => (
+            Some(sound.mix_path()),
+            0,
+            story.map_or(0, |s| s.length_ms()),
+        ),
         (Some(sound), _) => (Some(sound.mix_path()), start_ms, end_ms - start_ms),
         // Cut by the helper: from where video 0 is in the file, as long as it lasts.
         (None, Some((path, start, length))) if story.is_some() => {
@@ -732,6 +732,19 @@ pub fn build(
         }
         (None, None) => (None, 0, 0),
     };
+    // The photographed sky and scanned surface it names: fetched first for an export (a
+    // preview never waits on the network: it paints them until they are here).
+    let looks = match (environment, studio) {
+        (Some(env), Some(doc)) => {
+            if !out.as_os_str().is_empty() {
+                for warning in crate::studio::looks::ensure(&env.world) {
+                    crate::capture::scrawl_log(warning);
+                }
+            }
+            crate::studio::looks::find(&env.world, doc.sky_file.as_deref())
+        }
+        _ => crate::studio::environment::Looks::default(),
+    };
     let environment = environment.zip(environment_picture).map(|(env, picture)| {
         let aspect = width as f32 / height.max(1) as f32;
         match story {
@@ -744,6 +757,7 @@ pub fn build(
                 story.length_ms(),
                 &|t| crate::studio::environment::zoom_between(&deep_zooms, story.to_video(t)),
                 Some(&|t| story.camera_shape(t)),
+                &looks,
             ),
             None => crate::studio::environment::plan(
                 &env,
@@ -753,6 +767,7 @@ pub fn build(
                 end_ms,
                 &|t| crate::studio::environment::zoom_between(&deep_zooms, t),
                 None,
+                &looks,
             ),
         }
     });

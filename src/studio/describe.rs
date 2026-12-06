@@ -6,7 +6,9 @@
 //! back in `unknown`, so the editor can ask the on-device model instead
 //! (`scrawl-helper describe-environment`).
 
-use super::environment::{COLOR_NAMES, DeviceKind, Environment, Kind, Motion, PROPS, Preset, Rgb};
+use super::environment::{
+    Assets, COLOR_NAMES, DeviceKind, Environment, Kind, Motion, Name, PROPS, Preset, Rgb, Tone,
+};
 
 /// What a description changed.
 #[derive(Clone, Debug, PartialEq)]
@@ -237,6 +239,24 @@ impl Clause {
         false
     }
 
+    /// Whether `phrase` is in the clause in words not yet used; marks it used.
+    pub(super) fn take_free_phrase(&mut self, phrase: &str) -> bool {
+        let parts: Vec<&str> = phrase.split(' ').collect();
+        let n = parts.len();
+        if n > self.words.len() {
+            return false;
+        }
+        for start in 0..=self.words.len() - n {
+            if (0..n).all(|k| !self.used[start + k] && self.words[start + k] == parts[k]) {
+                for k in 0..n {
+                    self.used[start + k] = true;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn has(&self, any: &[&str]) -> bool {
         self.words.iter().any(|w| any.contains(&w.as_str()))
     }
@@ -457,6 +477,15 @@ pub fn describe(text: &str, current: &Environment, presets: &[Preset]) -> Descri
     let mut preset_words: Vec<String> = Vec::new();
     'presets: for (name, words) in PRESET_WORDS {
         for phrase in *words {
+            // "warm studio" is a sky, not the Studio preset.
+            let in_a_look = LOOK_SKIES
+                .iter()
+                .chain(LOOK_SURFACES)
+                .flat_map(|(_, looks)| looks.iter())
+                .any(|look| look.contains(phrase) && lower.contains(&format!(" {look}")));
+            if in_a_look {
+                continue;
+            }
             if lower.contains(&format!(" {phrase} ")) || lower.contains(&format!(" {phrase},")) {
                 if let Some(preset) = presets.iter().find(|p| p.name == *name) {
                     env = preset.environment;
@@ -528,12 +557,105 @@ pub fn describe(text: &str, current: &Environment, presets: &[Preset]) -> Descri
     }
 }
 
+/// Photographed skies by the phrases that name them (`look::catalogue::SKIES`).
+const LOOK_SKIES: &[(&str, &[&str])] = &[
+    ("warm-studio", &["warm studio"]),
+    (
+        "studio",
+        &["small studio", "studio sky", "softbox", "softboxes"],
+    ),
+    ("loft", &["loft", "big windows"]),
+    ("clouds", &["cloudy sky", "clouds", "cloudy", "open sky"]),
+    ("sunrise", &["sunrise", "dawn", "low sun"]),
+    ("river", &["city at dusk", "river", "riverside"]),
+    ("plaza", &["plaza", "city"]),
+    ("night", &["night sky", "starlit", "moonless", "starry sky"]),
+    ("painted", &["painted sky", "gradient sky"]),
+];
+/// Scanned surfaces by the phrases that name them (`look::catalogue::SURFACES`).
+const LOOK_SURFACES: &[(&str, &[&str])] = &[
+    ("worn-concrete", &["worn concrete", "concrete"]),
+    ("dark-wood", &["dark wood"]),
+    ("oak", &["oak"]),
+    ("plywood", &["plywood"]),
+    (
+        "boards",
+        &[
+            "floorboards",
+            "wooden floor",
+            "wood floor",
+            "boards",
+            "parquet",
+        ],
+    ),
+    ("limestone", &["limestone", "marble"]),
+    ("terrazzo", &["terrazzo"]),
+    ("ceramic", &["ceramic tiles", "ceramic", "tiles", "tiled"]),
+    ("granite", &["granite"]),
+    ("asphalt", &["asphalt", "tarmac"]),
+    ("plain", &["plain floor"]),
+];
+
+/// A photographed sky, a scanned surface or a tone curve by name ("a sunrise sky", "on oak",
+/// "film tone"). Only whole phrases no preset took, so "golden hour" stays the Sunset preset and
+/// "film" alone stays grain.
+fn read_looks(c: &mut Clause, env: &mut Environment, said: &mut Vec<String>) {
+    let label = |kind: Assets, id: &str| {
+        kind.choices()
+            .into_iter()
+            .find(|(choice, _, _)| *choice == id)
+            .map_or_else(|| id.to_owned(), |(_, label, _)| label.to_lowercase())
+    };
+    'sky: for (id, phrases) in LOOK_SKIES {
+        for phrase in *phrases {
+            if c.take_free_phrase(phrase) {
+                env.world.sky = Name::new(*id);
+                c.take(&["sky", "hdri", "hdr"]);
+                said.push(format!("{} sky", label(Assets::Sky, *id)));
+                break 'sky;
+            }
+        }
+    }
+    'surface: for (id, phrases) in LOOK_SURFACES {
+        for phrase in *phrases {
+            if c.take_free_phrase(phrase) {
+                env.world.surface = Name::new(*id);
+                c.take(&["floor", "floors", "ground"]);
+                said.push(format!("{} floor", label(Assets::Surface, *id)));
+                break 'surface;
+            }
+        }
+    }
+    for (phrase, tone) in [
+        ("film tone", Tone::Film),
+        ("filmic tone", Tone::Film),
+        ("film curve", Tone::Film),
+        ("agx", Tone::Film),
+        ("neutral tone", Tone::Neutral),
+        ("neutral curve", Tone::Neutral),
+    ] {
+        if c.take_free_phrase(phrase) {
+            env.finish.tone = tone;
+            said.push(format!(
+                "{} tone curve",
+                if tone == Tone::Film {
+                    "film"
+                } else {
+                    "neutral"
+                }
+            ));
+            break;
+        }
+    }
+}
+
 fn read_clause(c: &mut Clause, env: &mut Environment, said: &mut Vec<String>) {
     let light_words = [
         "light", "lights", "lit", "lighting", "lamp", "sun", "sunlight", "key", "window", "shadow",
         "shadows",
     ];
     let lit = c.has(&light_words);
+    read_looks(c, env, said);
 
     // The device.
     let devices: &[(&[&str], DeviceKind, &str)] = &[
@@ -1396,6 +1518,31 @@ mod tests {
         on.on = true;
         let d = describe("back to the flat wallpaper", &on, &built_in());
         assert!(!d.environment.on);
+    }
+
+    #[test]
+    fn photographed_skies_and_scanned_floors_by_name() {
+        let said = read("a phone, a sunrise sky, on an oak floor, film tone");
+        let world = said.environment.world;
+        assert_eq!(world.sky.as_str(), "sunrise");
+        assert_eq!(world.surface.as_str(), "oak");
+        assert_eq!(said.environment.finish.tone, Tone::Film);
+        assert!(said.unknown.is_empty(), "{:?}", said.unknown);
+        // A preset's words stay the preset's: "golden hour" is Sunset, not a sky.
+        assert_eq!(
+            read("warm studio sky").environment.world.sky.as_str(),
+            "warm-studio"
+        );
+        let sunset = read("golden hour");
+        assert!(sunset.understood.iter().any(|u| u == "Sunset preset"));
+        assert_eq!(
+            read("terrazzo and night sky")
+                .environment
+                .world
+                .sky
+                .as_str(),
+            "night"
+        );
     }
 
     #[test]

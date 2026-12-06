@@ -201,6 +201,8 @@ final class StudioModel: ObservableObject {
   @Published var clips: [JSONValue] = []
   @Published var selectedClip: Int?
   @Published var soundTask: StudioSoundTask?
+  /// Skies and surfaces being fetched (`lookTask`), by id ("own": your sky being read).
+  @Published var fetchingLooks: Set<String> = []
   @Published var soundError: String?
   @Published var describingSound = false
   @Published var describedSound: StudioDescribed?
@@ -317,6 +319,9 @@ final class StudioModel: ObservableObject {
     }
     if let task = object["storyTask"] as? [String: Any], task["done"] != nil {
       makingStory = false
+    }
+    if let task = object["lookTask"] as? [String: Any], let id = task["id"] as? String {
+      if task["done"] != nil { fetchingLooks.remove(id) } else { fetchingLooks.insert(id) }
     }
     if let error = object["error"] as? String {
       // With a state (the change undone) that state already answered the change in flight.

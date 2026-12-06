@@ -594,6 +594,19 @@ impl Session {
                 self.replace_doc(doc)
             }
             Op::Reference { path: Some(_) } => false,
+            Op::Sky { path: None } => {
+                let own = self.doc.settings.environment.world.sky.as_str() == "own";
+                if self.doc.sky_file.is_none() && !own {
+                    return false;
+                }
+                let mut doc = self.doc.clone();
+                doc.sky_file = None;
+                if own {
+                    doc.settings.environment.world.sky = environment::Name::new("painted");
+                }
+                self.replace_doc(doc)
+            }
+            Op::Sky { path: Some(_) } => false,
             Op::Undo => {
                 let Some(previous) = self.undo.pop() else {
                     return false;
@@ -838,6 +851,54 @@ fn answer(session: &mut Session, pipe: &Pipe, changed: bool, described: Option<V
             send(pipe, &message);
         }
         Err(error) => send(pipe, &json!({ "error": format!("{error:#}") })),
+    }
+}
+
+/// Fetches, a thread each, the chosen sky and surface that are not here yet (`looks`): the
+/// preview paints them meanwhile, and is answered again as each arrives.
+fn fetch_looks(session: &Arc<Mutex<Session>>, pipe: &Pipe) {
+    static FETCHING: std::sync::OnceLock<Mutex<Vec<&'static str>>> = std::sync::OnceLock::new();
+    let fetching = FETCHING.get_or_init(|| Mutex::new(Vec::new()));
+    let wanted = {
+        let Ok(s) = session.lock() else { return };
+        let env = &s.doc.settings.environment;
+        if !env.on {
+            return;
+        }
+        super::looks::missing(&env.world)
+    };
+    for (id, label) in wanted {
+        {
+            let Ok(mut f) = fetching.lock() else { return };
+            if f.contains(&id) {
+                continue;
+            }
+            f.push(id);
+        }
+        send(pipe, &json!({"lookTask": {"id": id, "label": label}}));
+        let (session, pipe) = (Arc::clone(session), Arc::clone(pipe));
+        std::thread::spawn(move || {
+            let fetched = super::looks::fetch(id);
+            if let Ok(mut f) = fetching.lock() {
+                f.retain(|x| *x != id);
+            }
+            match fetched {
+                Ok(()) => {
+                    crate::capture::scrawl_log(format!("Studio: {label} is here"));
+                    if let Ok(mut s) = session.lock() {
+                        answer(&mut s, &pipe, false, None);
+                    }
+                    send(&pipe, &json!({"lookTask": {"id": id, "done": true}}));
+                }
+                Err(error) => {
+                    crate::capture::scrawl_log(format!("Studio: {label}: {error:#}"));
+                    send(
+                        &pipe,
+                        &json!({"error": format!("{label} couldn't be fetched, so it is painted: {error:#}"), "lookTask": {"id": id, "done": true}}),
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -1162,6 +1223,37 @@ fn run(
             });
             continue;
         }
+        if let Op::Sky { path: Some(path) } = &op {
+            // Baking a sky's light reads the whole picture: under a second, on its own thread.
+            let (session, pipe, path) = (Arc::clone(&session), Arc::clone(&pipe), path.clone());
+            send(
+                &pipe,
+                &json!({"lookTask": {"id": "own", "label": "your sky"}}),
+            );
+            std::thread::spawn(move || {
+                let baked = super::looks::baked(&path);
+                let Ok(mut s) = session.lock() else { return };
+                match baked {
+                    Ok(_) => {
+                        let mut doc = s.doc.clone();
+                        doc.sky_file = Some(path);
+                        doc.settings.environment.on = true;
+                        doc.settings.environment.world.sky = environment::Name::new("own");
+                        let changed = s.replace_doc(doc);
+                        answer(&mut s, &pipe, changed, None);
+                        send(&pipe, &json!({"lookTask": {"id": "own", "done": true}}));
+                    }
+                    Err(error) => {
+                        crate::capture::scrawl_log(format!("Studio sky: {error:#}"));
+                        send(
+                            &pipe,
+                            &json!({"error": format!("{error:#}"), "lookTask": {"id": "own", "done": true}}),
+                        );
+                    }
+                }
+            });
+            continue;
+        }
         {
             let Ok(mut session) = session.lock() else {
                 break;
@@ -1170,6 +1262,7 @@ fn run(
             let changed = session.apply(&op);
             answer_or_undo(&mut session, &pipe, &op, before, changed);
         }
+        fetch_looks(&session, &pipe);
         render_sound(&session, &pipe, &renders);
     }
     // Let an export in flight finish before the process (the CLI) exits.

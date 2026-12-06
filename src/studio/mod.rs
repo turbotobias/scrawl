@@ -20,6 +20,7 @@ pub mod cursor;
 pub mod describe;
 pub mod editor;
 pub mod environment;
+pub mod looks;
 pub mod music;
 pub mod record;
 pub mod sound;
@@ -262,6 +263,9 @@ pub struct Doc {
     /// The story cut from the recording (Create story); the video plays it in place of the trim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub story: Option<story::Story>,
+    /// The person's own sky: an equirectangular .hdr or .exr, used when the world's sky is "own".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sky_file: Option<PathBuf>,
 }
 
 /// A zoom as the timeline shows it.
@@ -344,6 +348,12 @@ pub enum Op {
     },
     /// The take (of the next few) closest to the reference.
     MatchReference,
+    /// A sky of the person's own to light the world with (baked on its own thread); none:
+    /// forget it, and paint the sky.
+    Sky {
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
     /// An audio file laid on the timeline at `t`.
     AddSound {
         path: PathBuf,
@@ -442,6 +452,7 @@ impl Doc {
             | Op::DescribeSound { .. }
             | Op::Reference { .. }
             | Op::MatchReference
+            | Op::Sky { .. }
             | Op::MakeStory => return false,
             Op::ClearStory => self.story = None,
             Op::AddSound {

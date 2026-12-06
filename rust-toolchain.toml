@@ -1,0 +1,6 @@
+# Pinned, as PaceMap pins it: `crates/look` is built into both, so both build it with the same
+# compiler. Without a pin this checkout fell to an old nightly whose proc-macro libraries the
+# current macOS loader refuses ("mis-aligned LINKEDIT string pool").
+[toolchain]
+channel = "1.98.1"
+components = ["clippy", "rustfmt"]

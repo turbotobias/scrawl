@@ -178,6 +178,20 @@ fn compile_helper() {
     println!("cargo:rerun-if-changed={}", plist.display());
     // OUT_DIR is target/<profile>/build/scrawl-<hash>/out.
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    // The look's shading (crates/look, shared with PaceMap) as Metal, for the environment
+    // kernel to call: one source, so a change there reaches Studio on the next build.
+    let shade = manifest_dir.join("crates/look/src/shade.wgsl");
+    println!("cargo:rerun-if-changed={}", shade.display());
+    let msl = look::shade::msl().unwrap_or_else(|e| panic!("crates/look/src/shade.wgsl: {e}"));
+    let look_swift = out_dir.join("LookShade.swift");
+    std::fs::write(
+        &look_swift,
+        format!(
+            "// Made by build.rs from crates/look/src/shade.wgsl (naga). Not to be edited.\nlet lookShadeMSL = #\"\"\"\n{msl}\n\"\"\"#\n"
+        ),
+    )
+    .expect("can't write LookShade.swift");
+    sources.push(look_swift);
     let profile_dir = out_dir
         .ancestors()
         .nth(3)

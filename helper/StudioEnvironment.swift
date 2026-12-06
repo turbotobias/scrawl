@@ -83,6 +83,9 @@ struct StudioEnvProp: Hashable {
   var min: Double
   var max: Double
   var choices: [String]
+  /// For a choice from the look catalogue: each one's name, and who made it ("" for ours).
+  var labels: [String]
+  var credits: [String]
 
   init?(_ o: [String: Any]) {
     guard let path = o["path"] as? String, let kind = o["kind"] as? String else { return nil }
@@ -92,6 +95,15 @@ struct StudioEnvProp: Hashable {
     min = o["min"] as? Double ?? 0
     max = o["max"] as? Double ?? 1
     choices = o["choices"] as? [String] ?? []
+    labels = o["labels"] as? [String] ?? []
+    credits = o["credits"] as? [String] ?? []
+  }
+
+  /// A choice as the picker shows it: "Small studio · Poly Haven".
+  func shown(choice: String) -> String {
+    guard let i = choices.firstIndex(of: choice), i < labels.count else { return StudioEnvironmentSection.choiceLabel(choice) }
+    let credit = i < credits.count ? credits[i] : ""
+    return credit.isEmpty ? labels[i] : "\(labels[i]) · \(credit)"
   }
 
   var section: String { String(path.split(separator: ".").first ?? "") }
@@ -109,7 +121,8 @@ struct StudioEnvProp: Hashable {
     "world.top": "Sky", "world.bottom": "Horizon", "world.floorOn": "Floor", "world.floor": "Floor color",
     "world.reflect": "Reflection", "world.rough": "Floor roughness", "world.grid": "Grid", "world.gridColor": "Grid color",
     "world.fog": "Fog", "world.particles": "Particles", "world.particleColor": "Particle color",
-    "world.particleSize": "Particle size",
+    "world.particleSize": "Particle size", "world.sky": "Light", "world.reach": "Floor reach",
+    "world.blur": "Sky blur", "world.scale": "Pattern size", "finish.tone": "Tone curve", "world.surface": "Surface",
     "finish.exposure": "Exposure", "finish.bloom": "Bloom", "finish.vignette": "Vignette", "finish.grain": "Grain",
   ]
 
@@ -182,6 +195,20 @@ extension StudioModel {
   }
 
   func applyPreset(_ name: String) { request("preset", ["name": name]) }
+
+  /// An equirectangular HDR photograph of the person's own to light the world with.
+  func chooseSky() {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.init(filenameExtension: "hdr"), .init(filenameExtension: "exr")].compactMap { $0 }
+    panel.allowsMultipleSelection = false
+    panel.message = "Choose a sky: an equirectangular .hdr or .exr, twice as wide as it is tall. It lights the world, its sun casts the shadows, and it fills the background."
+    panel.prompt = "Light With It"
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    fetchingLooks.insert("own")
+    request("sky", ["path": url.path])
+  }
+
+  func forgetSky() { request("sky", [:]) }
   func savePreset(_ name: String) { request("savePreset", ["name": name]) }
   func deletePreset(_ name: String) { request("deletePreset", ["name": name]) }
 
@@ -415,6 +442,38 @@ struct StudioEnvironmentSection: View {
       }
       .pickerStyle(.segmented)
       .labelsHidden()
+    case "choice" where !prop.labels.isEmpty:
+      // A sky or surface from the look catalogue: who made it beside its name, a spinner on the
+      // row while it is fetched (painted meanwhile), and your own sky's file.
+      let chosen = model.choice(prop).wrappedValue
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 6) {
+          Picker(prop.label, selection: model.choice(prop)) {
+            ForEach(prop.choices, id: \.self) { choice in
+              Text(prop.shown(choice: choice)).tag(choice)
+            }
+          }
+          if model.fetchingLooks.contains(chosen) {
+            ProgressView().controlSize(.small).help("Fetching \(prop.shown(choice: chosen)); painted until it is here")
+          }
+        }
+        if prop.path == "world.sky" {
+          HStack(spacing: 8) {
+            Button(chosen == "own" ? "Another sky…" : "Your own sky…", action: model.chooseSky)
+              .buttonStyle(.link)
+            if chosen == "own" {
+              Button("Forget it", action: model.forgetSky).buttonStyle(.link)
+            }
+            if model.fetchingLooks.contains("own") { ProgressView().controlSize(.small) }
+          }
+          .font(.caption)
+        }
+        if let i = prop.choices.firstIndex(of: chosen), i < prop.credits.count, !prop.credits[i].isEmpty {
+          Text("From \(prop.credits[i]), CC0").font(.caption2).foregroundStyle(.tertiary)
+        }
+      }
+      .font(.callout)
+      .help(prop.about.prefix(1).uppercased() + prop.about.dropFirst())
     case "choice":
       Picker(prop.label, selection: model.choice(prop)) {
         ForEach(prop.choices, id: \.self) { choice in

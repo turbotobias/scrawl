@@ -942,6 +942,17 @@
       "docs": ["README.md#studio", "docs/export-and-retention.md"]
     },
     {
+      "id": "studio-looks",
+      "group": "export",
+      "name": "Studio skies and surfaces",
+      "says": "Lights a Studio scene with a real photographed sky (eight, from small studios to a city at dusk and a night, or your own HDR) whose sun casts the shadows and whose light and reflections fall on everything, stands it on one of ten scanned floors at real size, and rolls the highlights off neutrally or like film; fetched once from Poly Haven (CC0), checked, and kept.",
+      "status": "experiment:studio",
+      "platforms": ["mac"],
+      "added": "2026-12-06",
+      "note": "In Studio's Environment section: World › Light, Surface, Floor reach, Sky blur, Pattern size, and Finish › Tone curve; Your own sky… reads .hdr or .exr; scrawl looks [--fetch ID|all]. Files live in ~/Library/Application Support/scrawl/assets/. The crate crates/look is shared with PaceMap.",
+      "docs": ["README.md#studio", "docs/studio-assets.md", "docs/export-and-retention.md", "crates/look/README.md"]
+    },
+    {
       "id": "studio-sound",
       "group": "export",
       "name": "Studio sound",

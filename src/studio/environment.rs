@@ -246,18 +246,105 @@ pub enum Rest {
     Float,
 }
 
-/// The ground the device stands on, at the real size of its pattern.
+/// A short name kept inline, so `Environment` stays `Copy`: a sky's or a surface's id from
+/// `look`'s catalogue, or a painted one's.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Name {
+    len: u8,
+    bytes: [u8; 23],
+}
+
+impl Name {
+    pub const fn new(s: &str) -> Self {
+        let b = s.as_bytes();
+        let mut bytes = [0u8; 23];
+        let mut i = 0;
+        while i < b.len() && i < 23 {
+            bytes[i] = b[i];
+            i += 1;
+        }
+        Self {
+            len: i as u8,
+            bytes,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+impl Serialize for Name {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Name {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Name::new(&s))
+    }
+}
+
+/// The painted surfaces, drawn by the shader alone: plain, poured concrete (fine grain, broad
+/// stains), wooden boards (14 cm, running away from the camera) and 60 cm stone tiles.
+pub const PAINTED_SURFACES: [&str; 4] = ["plain", "concrete", "wood", "tile"];
+
+/// What a choice is made from when its list is `look`'s catalogue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Assets {
+    /// "painted", every sky in the catalogue, then "own" (the document's sky file).
+    Sky,
+    /// The painted surfaces, then every scanned one in the catalogue.
+    Surface,
+}
+
+impl Assets {
+    /// Each choice: its id, its label and who made it (empty for ours).
+    pub fn choices(self) -> Vec<(&'static str, &'static str, &'static str)> {
+        match self {
+            Assets::Sky => std::iter::once(("painted", "Painted", ""))
+                .chain(
+                    look::catalogue::SKIES
+                        .iter()
+                        .map(|s| (s.id, s.label, s.source.name())),
+                )
+                .chain(std::iter::once(("own", "Your own", "")))
+                .collect(),
+            Assets::Surface => [
+                ("plain", "Plain", ""),
+                ("concrete", "Painted concrete", ""),
+                ("wood", "Painted boards", ""),
+                ("tile", "Painted tiles", ""),
+            ]
+            .into_iter()
+            .chain(
+                look::catalogue::SURFACES
+                    .iter()
+                    .map(|s| (s.id, s.label, s.source.name())),
+            )
+            .collect(),
+        }
+    }
+}
+
+/// The curve scene light is mapped to the picture's with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Surface {
-    Plain,
-    /// Poured concrete: fine grain and broad stains.
+pub enum Tone {
+    /// Khronos PBR Neutral: colours as they are up to 0.76, highlights rolled off with their
+    /// hue. Keeps the screen's picture true.
     #[default]
-    Concrete,
-    /// Wooden boards, 14 cm wide, running away from the camera.
-    Wood,
-    /// 60 cm stone tiles with grout lines.
-    Tile,
+    Neutral,
+    /// AgX: highlights fade to white the way film's do.
+    Film,
 }
 
 /// What the picture is on.
@@ -415,12 +502,23 @@ pub struct World {
     pub particles: f32,
     pub particle_color: Rgb,
     pub particle_size: f32,
-    /// What the floor is made of.
-    pub surface: Surface,
+    /// What the floor is made of: a painted surface (`PAINTED_SURFACES`) or a scanned one from
+    /// `look`'s catalogue (fetched on first use; painted like it until then).
+    pub surface: Name,
+    /// The surface's pattern, times its real size.
+    pub scale: f32,
     /// Hills on the horizon, far off in the haze.
     pub hills: f32,
     /// The sun's disc and glow in the sky.
     pub sun: f32,
+    /// What lights the world and fills its background: "painted" (the colours, hills and sun
+    /// above), a photographed place from `look`'s catalogue (its light, its sun and its ground),
+    /// or "own" (the document's sky file).
+    pub sky: Name,
+    /// How far the floor reaches before the sky's own photographed ground, metres.
+    pub reach: f32,
+    /// How out of focus the sky behind is (0 sharp; a 2K sky is soft up close anyway).
+    pub blur: f32,
 }
 
 impl Default for World {
@@ -438,9 +536,13 @@ impl Default for World {
             particles: 0.0,
             particle_color: Rgb::hex(0xffffff),
             particle_size: 0.3,
-            surface: Surface::Concrete,
+            surface: Name::new("concrete"),
+            scale: 1.0,
             hills: 0.35,
             sun: 0.6,
+            sky: Name::new("painted"),
+            reach: 4.0,
+            blur: 0.35,
         }
     }
 }
@@ -454,6 +556,7 @@ pub struct Finish {
     pub bloom: f32,
     pub vignette: f32,
     pub grain: f32,
+    pub tone: Tone,
 }
 
 impl Default for Finish {
@@ -463,6 +566,7 @@ impl Default for Finish {
             bloom: 0.12,
             vignette: 0.2,
             grain: 0.05,
+            tone: Tone::Neutral,
         }
     }
 }
@@ -483,10 +587,15 @@ pub struct Environment {
 /// What a property takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
-    Number { min: f32, max: f32 },
+    Number {
+        min: f32,
+        max: f32,
+    },
     Color,
     Toggle,
     Choice(&'static [&'static str]),
+    /// A choice from `look`'s catalogue (and the painted ones), read when asked.
+    Asset(Assets),
 }
 
 /// One adjustable property: its JSON path in `Environment`, what it takes and what it does.
@@ -684,15 +793,43 @@ pub const PROPS: &[Prop] = &[
     num("world.particleSize", 0.0, 1.0, "particle size"),
     Prop {
         path: "world.surface",
-        kind: Kind::Choice(&["plain", "concrete", "wood", "tile"]),
-        about: "what the floor is made of, at its real size",
+        kind: Kind::Asset(Assets::Surface),
+        about: "what the floor is made of, at its real size: painted, or a scanned surface (Poly Haven, fetched on first use)",
     },
-    num("world.hills", 0.0, 1.0, "hills on the horizon, far off in the haze"),
+    num(
+        "world.scale",
+        0.25,
+        4.0,
+        "the surface's pattern, times its real size",
+    ),
+    num(
+        "world.hills",
+        0.0,
+        1.0,
+        "hills on the horizon, far off in the haze",
+    ),
     num("world.sun", 0.0, 1.0, "the sun's disc and glow in the sky"),
+    Prop {
+        path: "world.sky",
+        kind: Kind::Asset(Assets::Sky),
+        about: "what lights the world and fills its background: painted, a photographed place (Poly Haven, fetched on first use; its own light, sun and ground), or your own HDR sky",
+    },
+    num(
+        "world.reach",
+        0.5,
+        30.0,
+        "how far the floor reaches before the sky's own ground, metres",
+    ),
+    num("world.blur", 0.0, 1.0, "how out of focus the sky behind is"),
     num("finish.exposure", -2.0, 2.0, "brightness in stops"),
     num("finish.bloom", 0.0, 1.0, "glow around bright parts"),
     num("finish.vignette", 0.0, 1.0, "darker corners"),
     num("finish.grain", 0.0, 1.0, "film grain"),
+    Prop {
+        path: "finish.tone",
+        kind: Kind::Choice(&["neutral", "film"]),
+        about: "the tone curve: neutral keeps the screen's colours true, film rolls bright colours off to white like film",
+    },
 ];
 
 pub(crate) fn at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
@@ -762,6 +899,22 @@ pub(crate) fn schema_of(props: &[Prop]) -> Value {
                         o.insert("kind".into(), "choice".into());
                         o.insert("choices".into(), choices.to_vec().into());
                     }
+                    Kind::Asset(assets) => {
+                        let choices = assets.choices();
+                        o.insert("kind".into(), "choice".into());
+                        o.insert(
+                            "choices".into(),
+                            choices.iter().map(|c| c.0).collect::<Vec<_>>().into(),
+                        );
+                        o.insert(
+                            "labels".into(),
+                            choices.iter().map(|c| c.1).collect::<Vec<_>>().into(),
+                        );
+                        o.insert(
+                            "credits".into(),
+                            choices.iter().map(|c| c.2).collect::<Vec<_>>().into(),
+                        );
+                    }
                 }
                 Value::Object(o)
             })
@@ -788,19 +941,34 @@ pub(crate) fn valid(kind: Kind, value: &Value) -> Option<Value> {
             },
             _ => None,
         },
-        Kind::Choice(choices) => {
-            let wanted: String = value
-                .as_str()?
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            choices
-                .iter()
-                .find(|c| c.to_ascii_lowercase() == wanted)
-                .map(|c| Value::String((*c).to_owned()))
+        Kind::Choice(choices) => pick(choices.iter().copied(), value),
+        Kind::Asset(assets) => {
+            let choices = assets.choices();
+            // By id or by label ("Small studio", "worn concrete").
+            pick(choices.iter().map(|c| c.0), value).or_else(|| {
+                let wanted = squash(value.as_str()?);
+                choices
+                    .iter()
+                    .find(|c| squash(c.1) == wanted)
+                    .map(|c| Value::String(c.0.to_owned()))
+            })
         }
     }
+}
+
+/// Letters and digits only, lower case: how a choice is matched ("Push in", "pushIn", "push-in").
+fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn pick<'a>(mut choices: impl Iterator<Item = &'a str>, value: &Value) -> Option<Value> {
+    let wanted = squash(value.as_str()?);
+    choices
+        .find(|c| squash(c) == wanted)
+        .map(|c| Value::String(c.to_owned()))
 }
 
 impl Environment {
@@ -910,7 +1078,7 @@ pub fn built_in() -> Vec<Preset> {
                 reflect: 0.18,
                 rough: 0.35,
                 fog: 0.25,
-                surface: Surface::Tile,
+                surface: Name::new("tile"),
                 hills: 0.6,
                 sun: 0.6,
                 ..World::default()
@@ -920,6 +1088,7 @@ pub fn built_in() -> Vec<Preset> {
                 bloom: 0.15,
                 vignette: 0.18,
                 grain: 0.04,
+                ..Finish::default()
             };
         }),
         preset("Golden hour", &|e| {
@@ -955,7 +1124,7 @@ pub fn built_in() -> Vec<Preset> {
                 reflect: 0.12,
                 rough: 0.5,
                 fog: 0.4,
-                surface: Surface::Concrete,
+                surface: Name::new("concrete"),
                 hills: 0.6,
                 sun: 1.0,
                 ..World::default()
@@ -965,6 +1134,7 @@ pub fn built_in() -> Vec<Preset> {
                 bloom: 0.3,
                 vignette: 0.25,
                 grain: 0.05,
+                ..Finish::default()
             };
         }),
         preset("Desk", &|e| {
@@ -999,7 +1169,7 @@ pub fn built_in() -> Vec<Preset> {
                 reflect: 0.12,
                 rough: 0.45,
                 fog: 0.2,
-                surface: Surface::Wood,
+                surface: Name::new("wood"),
                 hills: 0.0,
                 sun: 0.0,
                 ..World::default()
@@ -1037,7 +1207,7 @@ pub fn built_in() -> Vec<Preset> {
                 reflect: 0.2,
                 rough: 0.5,
                 fog: 0.5,
-                surface: Surface::Wood,
+                surface: Name::new("wood"),
                 hills: 0.3,
                 sun: 0.0,
                 ..World::default()
@@ -1047,6 +1217,7 @@ pub fn built_in() -> Vec<Preset> {
                 bloom: 0.35,
                 vignette: 0.45,
                 grain: 0.1,
+                ..Finish::default()
             };
         }),
         preset("Neon", &|e| {
@@ -1080,7 +1251,7 @@ pub fn built_in() -> Vec<Preset> {
                 particles: 0.45,
                 particle_color: Rgb::hex(0x58e6ff),
                 particle_size: 0.25,
-                surface: Surface::Tile,
+                surface: Name::new("tile"),
                 hills: 0.45,
                 sun: 0.0,
                 ..World::default()
@@ -1090,6 +1261,7 @@ pub fn built_in() -> Vec<Preset> {
                 bloom: 0.6,
                 vignette: 0.4,
                 grain: 0.08,
+                ..Finish::default()
             };
         }),
         preset("Gallery", &|e| {
@@ -1115,7 +1287,7 @@ pub fn built_in() -> Vec<Preset> {
                 reflect: 0.1,
                 rough: 0.5,
                 fog: 0.6,
-                surface: Surface::Tile,
+                surface: Name::new("tile"),
                 hills: 0.0,
                 sun: 0.0,
                 ..World::default()
@@ -1193,6 +1365,7 @@ pub fn built_in() -> Vec<Preset> {
                 bloom: 0.4,
                 vignette: 0.5,
                 grain: 0.06,
+                ..Finish::default()
             };
         }),
         preset("Paper", &|e| {
@@ -1218,7 +1391,7 @@ pub fn built_in() -> Vec<Preset> {
                 reflect: 0.0,
                 rough: 1.0,
                 fog: 0.2,
-                surface: Surface::Plain,
+                surface: Name::new("plain"),
                 hills: 0.0,
                 sun: 0.0,
                 ..World::default()
@@ -1228,6 +1401,7 @@ pub fn built_in() -> Vec<Preset> {
                 bloom: 0.0,
                 vignette: 0.1,
                 grain: 0.12,
+                ..Finish::default()
             };
         }),
         preset("Blueprint", &|e| {
@@ -1249,7 +1423,7 @@ pub fn built_in() -> Vec<Preset> {
                 grid: 0.55,
                 grid_color: Rgb::hex(0xb9d4ff),
                 fog: 0.3,
-                surface: Surface::Plain,
+                surface: Name::new("plain"),
                 hills: 0.25,
                 sun: 0.0,
                 ..World::default()
@@ -1501,10 +1675,7 @@ impl Part {
     }
 
     fn lowest(&self) -> f32 {
-        self.corners()
-            .iter()
-            .map(|c| c[1])
-            .fold(f32::MAX, f32::min)
+        self.corners().iter().map(|c| c[1]).fold(f32::MAX, f32::min)
     }
 }
 
@@ -1600,10 +1771,20 @@ fn slab(env: &Environment, w: f32) -> Slab {
     };
     let body = d.color.linear();
     if d.kind != DeviceKind::Phone {
-        let metal = if d.kind == DeviceKind::Tablet { 0.85 } else { 0.2 };
-        let part = Part::new([0.0; 3], IDENTITY, [hx, hy, hz], radius, (hz * 0.8).min(0.012))
-            .finish(body, 0.35, metal, 0.0)
-            .casting();
+        let metal = if d.kind == DeviceKind::Tablet {
+            0.85
+        } else {
+            0.2
+        };
+        let part = Part::new(
+            [0.0; 3],
+            IDENTITY,
+            [hx, hy, hz],
+            radius,
+            (hz * 0.8).min(0.012),
+        )
+        .finish(body, 0.35, metal, 0.0)
+        .casting();
         return Slab {
             parts: vec![part],
             screen_part: 0,
@@ -1689,8 +1870,14 @@ fn slab(env: &Environment, w: f32) -> Slab {
     for (da, dl) in [(step, step), (step, -step), (-step, 0.0)] {
         let center = place(pc_across + da, pc_along + dl, lens_z);
         parts.push(
-            Part::new(center, IDENTITY, [lens_r, lens_r, lens_half], lens_r, 0.0012 * u)
-                .finish([0.012, 0.013, 0.016], 0.06, 0.5, 1.0),
+            Part::new(
+                center,
+                IDENTITY,
+                [lens_r, lens_r, lens_half],
+                lens_r,
+                0.0012 * u,
+            )
+            .finish([0.012, 0.013, 0.016], 0.06, 0.5, 1.0),
         );
         let out = -(lens_z - lens_half) - back_face;
         let up = pc_along + dl - lens_r + long_half;
@@ -1730,8 +1917,14 @@ fn slab(env: &Environment, w: f32) -> Slab {
             (body, 0.3, 1.0, 0.0)
         };
         parts.push(
-            Part::new(center, axes, [length * u / 2.0, thick, half_out], thick, 0.0016 * u)
-                .finish(color, rough, metal, coat),
+            Part::new(
+                center,
+                axes,
+                [length * u / 2.0, thick, half_out],
+                thick,
+                0.0016 * u,
+            )
+            .finish(color, rough, metal, coat),
         );
     }
 
@@ -1803,7 +1996,11 @@ pub fn geometry(env: &Environment, aspect: f32) -> Geometry {
             match p.rest {
                 Rest::Float => {
                     let axes = compose(&turn, &compose(&rot_x(-p.tilt), &rot_z(p.roll)));
-                    parts = slab.parts.iter().map(|q| q.moved([0.0; 3], &axes)).collect();
+                    parts = slab
+                        .parts
+                        .iter()
+                        .map(|q| q.moved([0.0; 3], &axes))
+                        .collect();
                     let low = parts.iter().map(Part::lowest).fold(f32::MAX, f32::min);
                     for q in &mut parts {
                         q.center[1] += p.lift - low;
@@ -1815,7 +2012,11 @@ pub fn geometry(env: &Environment, aspect: f32) -> Geometry {
                         .bump
                         .map_or(0.0, |(out, up)| (out / up.max(0.05)).atan().to_degrees());
                     let axes = compose(&turn, &compose(&rot_x(-(90.0 - rock)), &rot_z(p.roll)));
-                    parts = slab.parts.iter().map(|q| q.moved([0.0; 3], &axes)).collect();
+                    parts = slab
+                        .parts
+                        .iter()
+                        .map(|q| q.moved([0.0; 3], &axes))
+                        .collect();
                     let low = parts.iter().map(Part::lowest).fold(f32::MAX, f32::min);
                     for q in &mut parts {
                         q.center[1] -= low;
@@ -1913,7 +2114,9 @@ pub fn geometry(env: &Environment, aspect: f32) -> Geometry {
             let device = parts.len();
             parts.extend(stand);
             Geometry {
-                framed: (0..parts.len()).filter(|&i| i < device.min(1) || i >= device).collect(),
+                framed: (0..parts.len())
+                    .filter(|&i| i < device.min(1) || i >= device)
+                    .collect(),
                 parts,
                 screen,
             }
@@ -2045,14 +2248,7 @@ fn fit_distance(points: &[V], target: V, dir: V, tan_half: f32, aspect: f32, siz
 
 /// Where to aim and how far back to stand so `points` fill `size` of the frame, centred in it as
 /// the camera sees them (perspective puts a box's middle off its picture's middle).
-fn centred_fit(
-    points: &[V],
-    aim: V,
-    dir: V,
-    tan_half: f32,
-    aspect: f32,
-    size: f32,
-) -> (V, f32) {
+fn centred_fit(points: &[V], aim: V, dir: V, tan_half: f32, aspect: f32, size: f32) -> (V, f32) {
     let mut aim = aim;
     let mut distance = fit_distance(points, aim, dir, tan_half, aspect, size);
     for _ in 0..4 {
@@ -2127,12 +2323,14 @@ pub fn camera_keys(
         outline = screen.corners().to_vec();
     }
     // Aimed at the middle of all of it, so the device and its stand sit centred.
-    let (lo, hi) = outline.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| {
-        (
-            [lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])],
-            [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])],
-        )
-    });
+    let (lo, hi) = outline
+        .iter()
+        .fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| {
+            (
+                [lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])],
+                [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])],
+            )
+        });
     let (aim, fit) = centred_fit(
         &outline,
         mul(add(lo, hi), 0.5),
@@ -2230,12 +2428,95 @@ pub struct WorldPlan {
     pub grid: f32,
     pub grid_color: V,
     pub fog: f32,
-    /// 0 plain, 1 concrete, 2 wood, 3 tile.
+    /// The painted pattern: 0 plain, 1 concrete, 2 wood, 3 tile (a scanned surface's look-alike
+    /// until its maps are here).
     pub surface: u32,
     pub hills: f32,
     pub sun: f32,
     /// World units in a metre, for the floor's pattern and the haze.
     pub metres: f32,
+    /// A photographed sky, when one is chosen and here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sky: Option<SkyPlan>,
+    /// A scanned surface's maps, when one is chosen and here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maps: Option<MapsPlan>,
+    /// How far the floor reaches before the sky's own ground, metres.
+    pub reach: f32,
+}
+
+/// A photographed sky as the helper draws it (`look::bake` measured it).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkyPlan {
+    pub path: String,
+    /// Its texels capped (within the cone around `coneDir`, at `cap`) and then scaled.
+    pub scale: f32,
+    pub cap: f32,
+    pub cone_dir: V,
+    pub cone: f32,
+    /// Radians it is turned about the vertical (`look_turn`): its sun comes from the key's way.
+    pub turn: f32,
+    /// The ambient light's nine coefficients, times the ambient setting.
+    pub sh: [V; 9],
+    /// How far its ground reaches (0: none) and how high it was taken, metres.
+    pub reach: f32,
+    pub height: f32,
+    /// The mip level the background is seen at.
+    pub blur: f32,
+}
+
+/// A scanned surface's maps.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapsPlan {
+    pub base: String,
+    pub normal: String,
+    pub arm: String,
+    /// World units one repeat of the maps covers.
+    pub size: f32,
+    /// Whether its repeats may be broken up (a grain, not boards or tiles).
+    pub free: bool,
+}
+
+/// The photographed sky and the scanned surface a plan may use, found on disk beforehand
+/// (`studio::looks::find`). Without them the plan paints the sky and the floor.
+#[derive(Clone, Debug, Default)]
+pub struct Looks {
+    pub sky: Option<FoundSky>,
+    pub surface: Option<FoundSurface>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FoundSky {
+    pub path: std::path::PathBuf,
+    pub light: look::bake::Light,
+    /// How far its ground reaches (0: none) and how high it was taken, metres.
+    pub reach: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct FoundSurface {
+    /// Colour, normal, and ambient occlusion · roughness · metalness.
+    pub maps: [std::path::PathBuf; 3],
+    pub metres: f32,
+    pub free: bool,
+}
+
+/// A direction turned `a` radians about the vertical, as `look_turn` turns it.
+fn turned(d: V, a: f32) -> V {
+    let (s, c) = a.sin_cos();
+    [d[0] * c - d[2] * s, d[1], d[2] * c + d[0] * s]
+}
+
+/// The painted pattern for a surface name: its own, or a scanned surface's look-alike.
+fn painted_kind(name: &str) -> u32 {
+    let painted = look::catalogue::surface(name).map_or(name, |s| s.painted);
+    PAINTED_SURFACES
+        .iter()
+        .position(|p| *p == painted)
+        .unwrap_or(1) as u32
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2257,6 +2538,8 @@ pub struct FinishPlan {
     pub vignette: f32,
     pub grain: f32,
     pub focus: f32,
+    /// 0 neutral, 1 film (`look_tone`).
+    pub tone: u32,
 }
 
 /// The scene the helper renders around the picture, in world space (y up, floor at 0).
@@ -2283,16 +2566,19 @@ pub fn plan(
     end_ms: u64,
     zoom_at: ZoomAt,
     shape: Option<ShapeAt>,
+    looks: &Looks,
 ) -> EnvironmentPlan {
     let env = env.clamped();
     let aspect = picture[0].max(1) as f32 / picture[1].max(1) as f32;
     let geometry = geometry(&env, aspect);
-    let keys = camera_keys(&env, &geometry, out_aspect, start_ms, end_ms, zoom_at, shape);
+    let keys = camera_keys(
+        &env, &geometry, out_aspect, start_ms, end_ms, zoom_at, shape,
+    );
     let l = &env.light;
     let w = &env.world;
     let lin = |rgb: Rgb, k: f32| mul(rgb.linear(), k);
     let sky_mix = w.top.mix(w.bottom, 0.5);
-    let light = LightPlan {
+    let mut light = LightPlan {
         key: direction(l.direction, l.height),
         key_color: lin(l.color, l.key),
         fill: direction(-l.direction, 20.0),
@@ -2304,7 +2590,8 @@ pub fn plan(
         glow: l.glow,
         softness: l.softness,
     };
-    let world = WorldPlan {
+    let metres = units_per_metre(env.device.kind);
+    let mut world = WorldPlan {
         top: w.top.linear(),
         bottom: w.bottom.linear(),
         floor: w.floor_on.then(|| w.floor.linear()),
@@ -2313,16 +2600,55 @@ pub fn plan(
         grid: w.grid,
         grid_color: w.grid_color.linear(),
         fog: w.fog,
-        surface: match w.surface {
-            Surface::Plain => 0,
-            Surface::Concrete => 1,
-            Surface::Wood => 2,
-            Surface::Tile => 3,
-        },
+        surface: painted_kind(w.surface.as_str()),
         hills: w.hills,
         sun: w.sun,
-        metres: units_per_metre(env.device.kind),
+        metres,
+        sky: None,
+        maps: looks.surface.as_ref().map(|found| MapsPlan {
+            base: found.maps[0].display().to_string(),
+            normal: found.maps[1].display().to_string(),
+            arm: found.maps[2].display().to_string(),
+            size: found.metres * w.scale * metres,
+            free: found.free,
+        }),
+        reach: w.reach,
     };
+    if let Some(found) = &looks.sky {
+        // The sky lights the world: its sun is the key, turned to come from the key's way at
+        // its own height; the rest of it is the ambient; its horizon is the haze.
+        let bake = &found.light;
+        let azimuth = |d: V| d[0].atan2(-d[2]);
+        let turn = azimuth(bake.sun.dir) - azimuth(direction(l.direction, 0.0));
+        let ambient = l.ambient / Light::default().ambient;
+        light.key = turned(bake.sun.dir, -turn);
+        light.key_color = mul(bake.sun.color, l.key / Light::default().key);
+        light.softness = (bake.sun.spread / 0.2).clamp(0.05, 1.0);
+        let around = [
+            (bake.zenith[0] + bake.horizon[0]) * 0.5,
+            (bake.zenith[1] + bake.horizon[1]) * 0.5,
+            (bake.zenith[2] + bake.horizon[2]) * 0.5,
+        ];
+        light.fill_color = mul(around, l.fill);
+        light.sky = mul(bake.zenith, ambient);
+        light.ground = mul(bake.ground, ambient);
+        world.top = bake.zenith;
+        world.bottom = bake.horizon;
+        world.hills = 0.0;
+        world.sun = 0.0;
+        world.sky = Some(SkyPlan {
+            path: found.path.display().to_string(),
+            scale: bake.scale,
+            cap: bake.cap,
+            cone_dir: bake.cone_dir,
+            cone: bake.cone,
+            turn,
+            sh: bake.sh.map(|c| mul(c, ambient)),
+            reach: found.reach,
+            height: found.height,
+            blur: w.blur * 6.0,
+        });
+    }
     let screen = &geometry.screen;
     let particles = ParticlesPlan {
         count: (w.particles * 140.0).round() as u32,
@@ -2341,6 +2667,10 @@ pub fn plan(
         vignette: env.finish.vignette,
         grain: env.finish.grain,
         focus: env.camera.focus,
+        tone: match env.finish.tone {
+            Tone::Neutral => 0,
+            Tone::Film => 1,
+        },
     };
     EnvironmentPlan {
         picture,
@@ -2567,7 +2897,11 @@ mod tests {
         let tan_half = (env.camera.fov / 2.0).to_radians().tan();
         let dir = norm(sub(eye, target));
         // The device and its stand, all of it, fill the frame.
-        let outline: Vec<V> = g.framed.iter().flat_map(|&i| g.parts[i].corners()).collect();
+        let outline: Vec<V> = g
+            .framed
+            .iter()
+            .flat_map(|&i| g.parts[i].corners())
+            .collect();
         assert!(g.framed.len() > 1, "the stand is framed too");
         assert!(fits(
             &outline,
@@ -2619,7 +2953,10 @@ mod tests {
             assert!(floor.abs() < 1e-3, "{kind:?} stand at {floor}");
             let device = g.parts[0].lowest();
             let base_top = 6.0 * units_per_metre(kind) / 1000.0;
-            assert!((device - base_top).abs() < 2e-3, "{kind:?} rests at {device}");
+            assert!(
+                (device - base_top).abs() < 2e-3,
+                "{kind:?} rests at {device}"
+            );
             assert!(g.parts[0].axes[0][1].abs() < 1e-4, "{kind:?} stands level");
             // Lying down: on the floor, face up.
             env.place.rest = Rest::Table;

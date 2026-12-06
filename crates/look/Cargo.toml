@@ -1,0 +1,29 @@
+[package]
+name = "look"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The look of a 3D world, shared by Scrawl Studio and PaceMap: the skies and surfaces it is made of (where from, under what licence, pinned by hash), fetching them, baking a sky's light, and the shading both renderers draw with."
+publish = false
+
+[features]
+default = ["decode"]
+# Reading .hdr and .exr skies into floats, for the bake.
+decode = ["dep:image"]
+# The shading translated to Metal, for a renderer that is not wgpu (Scrawl's build script).
+msl = ["dep:naga"]
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+sha2 = "=0.10.9"
+# The versions PaceMap already locks, so taking this crate adds no new versions there.
+image = { version = "=0.25.10", default-features = false, features = ["hdr", "exr"], optional = true }
+naga = { version = "=29.0.4", default-features = false, features = ["wgsl-in", "msl-out"], optional = true }
+
+[dev-dependencies]
+serde_json = "=1.0.151"
+naga = { version = "=29.0.4", default-features = false, features = ["wgsl-in"] }
+
+[[example]]
+name = "msl"
+required-features = ["msl"]

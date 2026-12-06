@@ -528,6 +528,13 @@ enum Command {
         #[command(subcommand)]
         command: MicCommand,
     },
+    /// The skies and surfaces Studio's 3D world can be made of (crates/look's catalogue, shared
+    /// with PaceMap): each one's size, who made it and whether it is here. `--fetch <id>` gets one
+    /// ahead of use (`all`: every one); Studio fetches what it is given on first use anyway.
+    Looks {
+        #[arg(long)]
+        fetch: Option<String>,
+    },
     /// Open a capture in Studio: a polished video whose camera follows the pointer and zooms
     /// toward clicks, with a timeline to change every zoom and settings for the camera, the
     /// pointer, the frame and the size; Export writes it to ~/Movies/Scrawl.
@@ -2734,6 +2741,7 @@ fn main() -> Result<()> {
             TuneCommand::Reset => ui::TuneAction::Reset,
             TuneCommand::Rust => ui::TuneAction::Rust,
         }),
+        Command::Looks { fetch } => studio::looks::command(fetch.as_deref()),
         Command::Studio {
             bundle,
             render,

@@ -862,7 +862,13 @@ card, laptop, display, phone or tablet) in a lit 3D scene. The phone is an iPhon
 titanium frame, the Dynamic Island, the camera plateau and its lenses, the buttons. It rests the way a
 phone does: on a stand, lying on a table on its camera bump, or floating. The ground runs to a
 horizon of hills under a sky with a sun, in concrete, wooden boards or tiles at their real scale. It
-reflects the device and takes its contact shadow, and haze thickens with distance. There are also the
+reflects the device and takes its contact shadow, and haze thickens with distance. For a photograph's
+light, pick one of eight real skies (studios, a loft, clouds, a sunrise, a city by day and at dusk, a
+night) or your own `.hdr`/`.exr`: its sun casts the shadows, its light and reflections fall on every
+surface, and beyond the floor you see the place it was taken. The floor can be one of ten scanned
+surfaces (concrete, boards, oak, plywood, limestone, terrazzo, tiles, granite, asphalt) at their real
+size, and a tone curve rolls the highlights off neutrally or like film. They come from Poly Haven
+(CC0) and are fetched the first time a scene uses them ([where they come from](docs/studio-assets.md)). There are also the
 screen's light on what's near it, fog, a grid, particles, depth of field, bloom, vignette and grain.
 The camera drifts, orbits, pushes in or rises, and flies in toward the screen for the zooms. A scene
 in the recording's own shape is 16:9, because a phone's own shape leaves no room for the world. Pick a preset (Studio, Night desk, Neon, Gallery, Sunset, Deep space, Paper,
