@@ -23,6 +23,12 @@ what's on screen; padding, a wallpaper and a bigger pointer; an editor for the z
 
 <a href="docs/fork/studio.mp4"><img src="docs/fork/studio.webp" width="100%" alt="The same checkout capture exported: the original crops and zooms the raw screen; this fork frames the bag card on a wallpaper with padding and a large pointer"></a>
 
+**Scrawl Studio.** An app of its own for making the video: drop captures, clips, pictures, a song
+and a few lines on its desk and press Make. It writes the film to the video template and renders it.
+This clip is one, made from an 8-second capture and five lines.
+
+<a href="docs/fork/studio-app.mp4"><img src="docs/fork/studio-app.webp" width="100%" alt="A film Scrawl Studio made: the finished checkout with the title over it, three short lines on paper cards, then the capture punched in on the Pay button and the name"></a>
+
 **Hear yourself.** The capsule shows your voice and words as you talk, whichever engine
 transcribes, so a dead mic is obvious.
 
@@ -901,6 +907,34 @@ pushes in slowly, then one break, the largest change in the recording. The break
 moves: the camera cuts close, the only zooms, and the music's drop. Then a landing that eases out and
 holds on the last frame. The timeline shows the story's beats and how much faster each sped piece
 plays. *Remove story* goes back to the whole recording, its zooms and its trim.
+
+## Scrawl Studio
+
+Scrawl records; Scrawl Studio makes videos. It is installed beside Scrawl
+(`~/Applications/Scrawl Studio.app`) and opens on a desk: write what the video is, drop anything on
+it (captures, clips, pictures, a song, notes), pick a frame, a length and a look, and press Make.
+Scrawl hands a capture over with **Open in Studio** on Home and **Open Last Capture in Studio…** in
+its menu, and the desk lists Scrawl's captures as they are made.
+
+What you write is read as the [video template](docs/studio-app.md#the-template) reads a brief: the
+first sentence is the idea, the lines after it go on screen, a line that asks ("Try it at …")
+closes it and a short last line signs off. `music:` and `look:` lines set the sound and the world.
+Studio picks a form from what you gave it (a demo, a reveal, words, a sting or a loop), lays a steady
+stretch, one break on the music's drop and a landing, times each beat for reading and seeing, cuts on
+the beat, writes music for it and renders an MP4. Each film is a folder in `~/Movies/Scrawl Studio`
+with the brief, the film and `score.md`: the idea, the shape drawn, every beat with why it is that
+long, and a table for you to mark each beat too fast, right or too slow.
+
+```sh
+scrawl film new latest --words "Scrawl Studio makes the video for you.
+Record a scroll
+Press Make
+Scrawl Studio"                                  # a film folder from a capture and words
+scrawl film add FILM clip.mov logo.png song.m4a # more things to use
+scrawl film score FILM                           # the plan alone: score.md
+scrawl film make FILM                            # plan and render: film.mp4
+scrawl film open latest                          # the desk, with the capture on a new film
+```
 
 ## Keeping captures small
 

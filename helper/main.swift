@@ -14,6 +14,8 @@
 //   scrawl-helper shrink MOVIE --out FILE.mov [--max-edge PX] [--bitrate BPS]   HEVC copy, same timeline
 //   scrawl-helper export PLAN.json                      shareable .mp4: crop/camera, burned-in ink, audio (Export.swift)
 //   scrawl-helper sound PLAN.json --out MIX.wav [--analyze]   Studio's music, effects and voice, mixed (Sound.swift)
+//   scrawl-helper film PLAN.json                        a film Scrawl Studio made, rendered (Film.swift)
+//   scrawl-helper studio-app                            Scrawl Studio's desk (StudioApp.swift; the app itself inside Scrawl Studio.app)
 //   scrawl-helper motion VIDEO                          how much the picture changes, 5 times a second (Story.swift)
 //   scrawl-helper analyze-song FILE                     a song's tempo, key, chords, groove and energy (SoundAnalysis.swift)
 //   scrawl-helper split-audio FILE --out-dir DIR        a song as drums, harmonic, bass, center and sides WAVs
@@ -118,6 +120,11 @@ func runAsync(_ body: @escaping () async throws -> Void) -> Never {
 }
 
 let arguments = Array(CommandLine.arguments.dropFirst())
+// Inside Scrawl Studio.app this binary is the app: started with no command (Finder, the Dock,
+// `open`), it shows Studio's desk (StudioApp.swift).
+if Bundle.main.bundleIdentifier == StudioApp.bundleID, arguments.first.map({ $0.hasPrefix("-") }) ?? true {
+  StudioApp.run()
+}
 switch arguments.first {
 case "devices":
   emit(Phone.cabled())
@@ -156,6 +163,11 @@ case "transcript-editor":
   TranscriptEditor.run(arguments: arguments)
 case "studio":
   Studio.run(arguments: arguments)
+case "studio-app":
+  StudioApp.run()
+case "film":
+  guard arguments.count >= 2 else { fail("film needs PLAN.json") }
+  runAsync { try await FilmRenderer.run(plan: URL(filePath: arguments[1])) }
 case "speech-model":
   let install = arguments.contains("--install")
   runAsync { await SpeechModel.run(install: install, preferred: option("--locale", in: arguments)) }

@@ -20,6 +20,7 @@ pub mod cursor;
 pub mod describe;
 pub mod editor;
 pub mod environment;
+pub mod film;
 pub mod looks;
 pub mod music;
 pub mod record;
@@ -33,6 +34,41 @@ use serde::{Deserialize, Serialize};
 use crate::export::camera::{Follow, Params, Zoom};
 
 pub const FILE: &str = "studio.json";
+
+const STUDIO_APP_NAME: &str = "Scrawl Studio.app";
+
+/// Where Scrawl Studio is installed: `~/Applications`, else `/Applications`.
+pub fn studio_app() -> Option<PathBuf> {
+    let home = dirs::home_dir().map(|h| h.join("Applications").join(STUDIO_APP_NAME));
+    home.into_iter()
+        .chain(std::iter::once(
+            PathBuf::from("/Applications").join(STUDIO_APP_NAME),
+        ))
+        .find(|p| p.join("Contents/Info.plist").is_file())
+}
+
+/// Opens Scrawl Studio with `paths` (recordings, clips, pictures, songs, text) in a new film, or
+/// on its desk when there are none. From an agent's shell (no terminal) it opens behind the
+/// window in front (`helper::windows_behind`).
+pub fn open_studio_app(paths: &[PathBuf]) -> anyhow::Result<()> {
+    use anyhow::Context;
+    let app =
+        studio_app().context("Scrawl Studio isn't installed: run ./scripts/install-app.sh")?;
+    let mut command = std::process::Command::new("/usr/bin/open");
+    if crate::helper::windows_behind() {
+        command.arg("-g");
+    }
+    command.arg("-a").arg(&app).args(paths);
+    let status = command.status().context("Could not run open")?;
+    anyhow::ensure!(status.success(), "Scrawl Studio did not open ({status})");
+    Ok(())
+}
+
+/// Whether Scrawl offers to open a capture in Studio: Scrawl Studio is installed, or the `studio`
+/// experiment is on (the editor inside Scrawl).
+pub fn offered() -> bool {
+    recording_for_studio() || studio_app().is_some()
+}
 
 /// Whether captures record for Studio: the pointer left out of the video and tracked instead.
 pub fn recording_for_studio() -> bool {

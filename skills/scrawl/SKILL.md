@@ -94,6 +94,31 @@ scrawl export <bundle> --studio --out demo.mp4       # the video with its Studio
 - Video and audio go to the Trash 7 days after a capture unless the person changed that in Settings. After that `zoom`, `frames` and `export` can't read the video, but `frames/`, the contact sheet and `scrawl.json` remain.
 - `scrawl <command> --help` lists every flag, and `scrawl skill` prints this guide as the installed version knows it.
 
+## Making a video with Scrawl Studio
+
+Scrawl Studio makes a whole video from captures, clips, pictures, a song and a few lines, following
+the video template. Use it when the person asks for a video, a demo or a clip made from captures.
+
+```sh
+scrawl film new <bundle> [clip.mov logo.png song.m4a notes.md] --words "The idea in one sentence.
+A line on screen
+Another line
+Try it at example.com
+Name" [--length 30] [--frame wide|tall|square] [--loop] [--look dusk|ocean|mint|graphite|paper]
+scrawl film score <film>          # the plan alone: <film>/score.md
+scrawl film make <film> [--json]  # plan and render: <film>/film.mp4
+scrawl film list | recordings     # films, and captures to use
+scrawl film open [files]          # hand them to the app (opens behind the window in front)
+```
+
+- `new` prints the film's folder; pass it to the others. Captures are read in place, never changed.
+- The words: the first sentence is the idea; later lines go on screen; a line that asks closes it; a
+  short last line signs off. `music: …` and `look: …` lines set the sound and the world and are not
+  shown.
+- Read `score.md` before showing the film: the shape, each beat's length and why, and "Left out"
+  notes for lines that had no room. Look at frames across the break (`ffmpeg -ss T -i film.mp4
+  -frames:v 1 f.png`). Don't play it aloud; the person does the timing pass in its table.
+
 ## Recording the screen yourself
 
 To film something for a video or a check, record with `scrawl record`. Scrawl itself records it (the running app, or a small recorder it starts when the app isn't running), beside whatever the person is recording and beside up to five other `scrawl record` runs, each into its own bundle. Never press their shortcut, start a second Scrawl or restart the app to get a recording: that ends or loses theirs.

@@ -181,6 +181,82 @@ fi
 codesign --force --sign "${IDENTITY}" --identifier "dev.kitlangton.scrawl.helper" "${MACOS_DIR}/scrawl-helper"
 codesign --force --sign "${IDENTITY}" --identifier "dev.kitlangton.scrawl" "${APP_DIR}"
 
+# Scrawl Studio, an app of its own beside Scrawl: a Dock icon, a desk to drop things on, files
+# opened with it. The same two binaries, the helper as its main executable: started bare under this
+# identifier it opens the desk (helper/StudioApp.swift), and the `scrawl` beside it composes and
+# renders (`scrawl film`). Copies, not links: each bundle seals its own. Built beside the installed
+# Scrawl; a staged build (SCRAWL_APP_DIR) makes one only where SCRAWL_STUDIO_DIR says.
+STUDIO_DIR="${SCRAWL_STUDIO_DIR:-}"
+if [[ -z "${STUDIO_DIR}" && -z "${SCRAWL_APP_DIR:-}" ]]; then
+  STUDIO_DIR="${HOME}/Applications/Scrawl Studio.app"
+fi
+if [[ -n "${STUDIO_DIR}" ]]; then
+  STUDIO_MACOS="${STUDIO_DIR}/Contents/MacOS"
+  mkdir -p "${STUDIO_MACOS}" "${STUDIO_DIR}/Contents/Resources"
+  # A new file, not one written over: a Studio that is open keeps running the old one.
+  rm -f "${STUDIO_MACOS}/scrawl" "${STUDIO_MACOS}/scrawl-helper"
+  cp -f "${REPO_DIR}/target/debug/scrawl" "${STUDIO_MACOS}/scrawl"
+  cp -f "${REPO_DIR}/target/debug/scrawl-helper" "${STUDIO_MACOS}/scrawl-helper"
+  chmod +x "${STUDIO_MACOS}/scrawl" "${STUDIO_MACOS}/scrawl-helper"
+  cp -f "${REPO_DIR}/assets/Studio.icns" "${STUDIO_DIR}/Contents/Resources/Studio.icns"
+  cat > "${STUDIO_DIR}/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>scrawl-helper</string>
+  <key>CFBundleIconFile</key>
+  <string>Studio</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.kitlangton.scrawl.studio</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Scrawl Studio</string>
+  <key>CFBundleDisplayName</key>
+  <string>Scrawl Studio</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>15.0</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.video</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Film material</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.movie</string>
+        <string>public.image</string>
+        <string>public.audio</string>
+        <string>public.plain-text</string>
+        <string>net.daringfireball.markdown</string>
+        <string>public.folder</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>
+PLIST
+  codesign --force --sign "${IDENTITY}" --identifier "dev.kitlangton.scrawl.studio.tool" "${STUDIO_MACOS}/scrawl"
+  codesign --force --sign "${IDENTITY}" --identifier "dev.kitlangton.scrawl.studio" "${STUDIO_DIR}"
+  # Known to Launch Services at once: Spotlight, `open -a "Scrawl Studio"`, Open With.
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${STUDIO_DIR}" || true
+fi
+
 if [[ "${SCRAWL_NO_LAUNCH:-0}" == "1" ]]; then
   exit 0
 fi

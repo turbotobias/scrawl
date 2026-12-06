@@ -280,7 +280,7 @@ pub fn create(
 
 /// `helper::motion` for `video`, cached by its path, size and time. Without it the story still
 /// has the words, ink and marks.
-fn motion(video: &std::path::Path) -> Vec<(u64, f32)> {
+pub fn motion(video: &std::path::Path) -> Vec<(u64, f32)> {
     use std::hash::{Hash, Hasher};
     let meta = std::fs::metadata(video).ok();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -680,7 +680,14 @@ mod tests {
             motion: (0..1_200)
                 .map(|i| {
                     let t = i * 100;
-                    (t, if (60_000..70_000).contains(&t) { 0.05 } else { 0.001 })
+                    (
+                        t,
+                        if (60_000..70_000).contains(&t) {
+                            0.05
+                        } else {
+                            0.001
+                        },
+                    )
                 })
                 .collect(),
             budget_ms: 60_000,
@@ -696,7 +703,10 @@ mod tests {
                 assert!(story.to_story(((a + b) / 2) as f64).is_none());
                 continue;
             };
-            assert!((sb - sa - (b - a) as f64).abs() < 2.0, "{a}..{b} plays in real time");
+            assert!(
+                (sb - sa - (b - a) as f64).abs() < 2.0,
+                "{a}..{b} plays in real time"
+            );
         }
         let mut last = 0;
         for s in &story.segments {
@@ -711,7 +721,10 @@ mod tests {
         assert!(story.length_ms() <= 60_000 + LANDING_HOLD_MS);
         assert!(story.length_ms() < 40_000, "{}", story.length_ms());
         // The scrolling between 53 s and 78 s is sped through.
-        let sped = story.segments.iter().find(|s| s.from_ms <= 65_000 && s.to_ms >= 65_000);
+        let sped = story
+            .segments
+            .iter()
+            .find(|s| s.from_ms <= 65_000 && s.to_ms >= 65_000);
         let sped = sped.expect("the scroll is in the story");
         assert!(sped.speed() > 4.0, "{sped:?}");
         assert!(!sped.voiced());
@@ -739,7 +752,10 @@ mod tests {
         let shown = story.to_story(80_000.0).unwrap();
         assert!(brk.from_ms as f64 <= shown && shown <= brk.to_ms as f64);
         let hold = story.segments.last().unwrap();
-        assert_eq!((hold.from_ms, hold.length_ms), (hold.to_ms, LANDING_HOLD_MS));
+        assert_eq!(
+            (hold.from_ms, hold.length_ms),
+            (hold.to_ms, LANDING_HOLD_MS)
+        );
         assert_eq!(story.beats.last().unwrap().to_ms, story.length_ms());
     }
 
@@ -751,10 +767,17 @@ mod tests {
             let t = story.to_story(mid).unwrap();
             assert!((story.to_video(t) - mid).abs() < 1.0);
         }
-        assert_eq!(story.to_video(1e12), story.segments.last().unwrap().to_ms as f64);
+        assert_eq!(
+            story.to_video(1e12),
+            story.segments.last().unwrap().to_ms as f64
+        );
         let voiced = story.voiced();
         assert!(voiced.iter().all(|v| v[1] > v[0]));
-        assert!(voiced.windows(2).all(|w| w[1][2] >= w[0][2] + (w[0][1] - w[0][0])));
+        assert!(
+            voiced
+                .windows(2)
+                .all(|w| w[1][2] >= w[0][2] + (w[0][1] - w[0][0]))
+        );
     }
 
     #[test]

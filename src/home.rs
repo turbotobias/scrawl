@@ -43,7 +43,7 @@ pub struct HomeView {
     /// the window buckets into its own days.
     pub times: Vec<u64>,
     pub total: usize,
-    /// Studio and Improve Transcript are on (`studio`, `improveTranscript` experiments).
+    /// Studio is offered (`studio::offered`) and Improve Transcript is on (`improveTranscript`).
     pub studio: bool,
     pub improve: bool,
     /// A capture just copied, for a moment (the window shows Copied on it).
@@ -144,6 +144,24 @@ fn card(path: &Path, made: u64) -> Option<Recent> {
     Some(recent)
 }
 
+/// The newest `count` captures in `dir` that still have their video, as cards (Studio's desk).
+pub fn recent(dir: &Path, count: usize) -> Vec<Recent> {
+    let mut all: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "scrawl") && path.is_dir())
+        .map(|path| (made_at(&path), path))
+        .collect();
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    all.iter()
+        .filter_map(|(made, path)| card(path, *made))
+        .filter(|r| r.video)
+        .take(count)
+        .collect()
+}
+
 /// The captures in `dir`: the newest `RECENT` as cards, and when each of the last `DAYS` days'
 /// were made.
 pub fn read(dir: &Path, now_ms: u64) -> HomeView {
@@ -169,7 +187,7 @@ pub fn read(dir: &Path, now_ms: u64) -> HomeView {
             .filter(|made| *made >= since)
             .collect(),
         total: all.len(),
-        studio: crate::handoff::experiment("studio"),
+        studio: crate::studio::offered(),
         improve: crate::handoff::experiment("improveTranscript"),
         copied: None,
         opening: None,

@@ -519,7 +519,7 @@ objc2::define_class!(
                 item.setHidden(!crate::handoff::video_export());
             }
             if let Some(item) = menu.itemWithTag(STUDIO_MENU_TAG) {
-                item.setHidden(!crate::studio::recording_for_studio());
+                item.setHidden(!crate::studio::offered());
             }
             rebuild_audio_menu(menu, self);
         }
@@ -530,7 +530,7 @@ objc2::define_class!(
 const INBOX_MENU_TAG: isize = 0x5c4a;
 /// Tag on **Export Last Capture as Video…**, shown only with `"videoExport": true`.
 const EXPORT_VIDEO_MENU_TAG: isize = 0x5c4e;
-/// Tag on **Open Last Capture in Studio…**, shown only with the `studio` experiment.
+/// Tag on **Open Last Capture in Studio…**, shown when Studio is offered (`studio::offered`).
 const STUDIO_MENU_TAG: isize = 0x5c51;
 /// Tag on **Audio of Last Capture**, shown when it kept more than one microphone's track.
 const AUDIO_MENU_TAG: isize = 0x5c50;
@@ -770,7 +770,7 @@ pub(super) fn install_status_bar() -> Option<flume::Receiver<MenuAction>> {
     add("Open Last Capture in Studio…", sel!(openStudio:));
     if let Some(item) = menu.itemAtIndex(menu.numberOfItems() - 1) {
         item.setTag(STUDIO_MENU_TAG);
-        item.setHidden(!crate::studio::recording_for_studio());
+        item.setHidden(!crate::studio::offered());
     }
     let audio = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(

@@ -171,6 +171,65 @@ enum SoundCommand {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum FilmCommand {
+    /// Start a film in ~/Movies/Scrawl Studio from words and things to use (recordings, clips,
+    /// pictures, a song, notes); prints its folder.
+    New {
+        /// Recordings (`.scrawl`, or `latest`), clips, pictures, a song, text files.
+        materials: Vec<PathBuf>,
+        /// What it's about: the first sentence is the idea; later lines go on screen; a line
+        /// that asks ("Try it at …") closes it; a short last line signs off. `music:` and
+        /// `look:` lines change the sound and the world instead.
+        #[arg(long, default_value = "")]
+        words: String,
+        /// About how long, in seconds (6 or under makes a sting). Without it, as long as it needs.
+        #[arg(long)]
+        length: Option<u32>,
+        /// wide (16:9), tall (9:16) or square.
+        #[arg(long, default_value = "wide")]
+        frame: String,
+        /// The end leads back into the start, with no closing cards.
+        #[arg(long = "loop")]
+        loops: bool,
+        /// The cards' colours: dusk, ocean, mint, graphite or paper.
+        #[arg(long)]
+        look: Option<String>,
+    },
+    /// Add things to a film.
+    Add { film: PathBuf, materials: Vec<PathBuf> },
+    /// Read the film's brief and write its score (`score.md`): the idea, the shape, every beat
+    /// with its computed length. Nothing is rendered.
+    Score { film: PathBuf },
+    /// Make the film: the score, each recording in its Studio look, the music, `film.mp4`.
+    Make {
+        film: PathBuf,
+        /// JSON lines (`say`, `progress`, `done`, `error`), for Scrawl Studio.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Render `film.json` as it is, after it was changed by hand or by an agent.
+    Render {
+        film: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The films, newest first.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scrawl's recent captures, for Studio's desk.
+    Recordings {
+        #[arg(long, default_value_t = 24)]
+        count: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open Scrawl Studio, with these things in a new film (none: its desk).
+    Open { materials: Vec<PathBuf> },
+}
+
 #[derive(Subcommand)]
 enum MicCommand {
     /// The connected microphones (id, name), marking the default and the one recordings use.
@@ -588,6 +647,16 @@ enum Command {
         /// shell (no terminal) goes just behind the window in front.
         #[arg(long)]
         front: bool,
+        /// Speak the editor's protocol on stdin and stdout for a window Scrawl Studio shows.
+        #[arg(long, hide = true)]
+        serve: bool,
+    },
+    /// Make a video from anything: words, recordings, clips, pictures, a song. Scrawl Studio's
+    /// Make, following the video template: an idea, a shape, a score with computed lengths,
+    /// cuts on the beat.
+    Film {
+        #[command(subcommand)]
+        command: FilmCommand,
     },
     /// Read a song the way Studio's sound does (tempo, key, chords, groove, energy), or split it
     /// into parts.
@@ -890,6 +959,170 @@ enum Command {
 
 /// `skills/scrawl/SKILL.md`, the same text `bunx skills add kitlangton/scrawl` installs.
 const SKILL: &str = include_str!("../skills/scrawl/SKILL.md");
+
+fn film_command(command: FilmCommand) -> Result<()> {
+    use studio::film;
+    let resolve = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
+        paths
+            .into_iter()
+            .map(|p| {
+                if p.as_os_str() == "latest" {
+                    handoff::load_bundle(&p).map_or(p, |(dir, _)| dir)
+                } else {
+                    p
+                }
+            })
+            .collect()
+    };
+    let json_line = |value: serde_json::Value| {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{value}");
+        let _ = out.flush();
+    };
+    match command {
+        FilmCommand::New {
+            materials,
+            words,
+            length,
+            frame,
+            loops,
+            look,
+        } => {
+            let frame = match frame.to_lowercase().as_str() {
+                "wide" | "16:9" => film::Frame::Wide,
+                "tall" | "vertical" | "9:16" => film::Frame::Tall,
+                "square" | "1:1" => film::Frame::Square,
+                other => anyhow::bail!("No frame called {other:?}: wide, tall or square"),
+            };
+            let look = match look.as_deref().map(str::to_lowercase).as_deref() {
+                None | Some("dusk") => studio::Wallpaper::Dusk,
+                Some("ocean") => studio::Wallpaper::Ocean,
+                Some("mint") => studio::Wallpaper::Mint,
+                Some("graphite") => studio::Wallpaper::Graphite,
+                Some("paper") => studio::Wallpaper::Paper,
+                Some(other) => anyhow::bail!("No look called {other:?}: dusk, ocean, mint, graphite or paper"),
+            };
+            let brief = film::Brief {
+                words,
+                length_s: length,
+                frame,
+                loops,
+                look,
+                ..film::Brief::default()
+            };
+            let dir = film::create(&film::films_dir(), &brief)?;
+            for line in film::add(&dir, &resolve(materials))? {
+                eprintln!("{line}");
+            }
+            println!("{}", dir.display());
+            Ok(())
+        }
+        FilmCommand::Add { film: dir, materials } => {
+            for line in film::add(&dir, &resolve(materials))? {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        FilmCommand::Score { film: dir } => {
+            let brief = film::Brief::load(&dir)?;
+            let read = film::read(&dir, &brief, &mut |line| eprintln!("{line}"));
+            let mut score = film::score(&brief, &read);
+            score.notes.extend(read.skipped.iter().map(|s| format!("Could not read {s}")));
+            let path = dir.join(film::SCORE);
+            std::fs::write(&path, film::score_md(&score, &brief))?;
+            println!(
+                "{} · {} · {:.1} s · {} beats · break {}",
+                path.display(),
+                score.shape_name(),
+                score.length_ms as f64 / 1_000.0,
+                score.rows.len(),
+                score.break_ms.map_or("none".into(), |b| format!("at {:.1} s", b as f64 / 1_000.0))
+            );
+            Ok(())
+        }
+        FilmCommand::Make { film: dir, json } => {
+            let made = if json {
+                film::make(
+                    &dir,
+                    &mut |line| json_line(serde_json::json!({ "say": line })),
+                    &mut |p| json_line(serde_json::json!({ "progress": p })),
+                )
+            } else {
+                film::make(&dir, &mut |line| eprintln!("{line}"), &mut |_| {})
+            };
+            match (made, json) {
+                (Ok(made), true) => {
+                    json_line(serde_json::json!({ "done": made }));
+                    Ok(())
+                }
+                (Ok(made), false) => {
+                    println!("{} · {:.1} s · score: {}", made.film.display(), made.length_ms as f64 / 1_000.0, made.score.display());
+                    for note in made.notes {
+                        eprintln!("{note}");
+                    }
+                    Ok(())
+                }
+                (Err(error), true) => {
+                    json_line(serde_json::json!({ "error": format!("{error:#}") }));
+                    std::process::exit(1)
+                }
+                (Err(error), false) => Err(error),
+            }
+        }
+        FilmCommand::Render { film: dir, json } => {
+            let plan: film::FilmPlan = serde_json::from_slice(
+                &std::fs::read(dir.join(film::PLAN)).context("No film.json: make the film first")?,
+            )?;
+            let result = if json {
+                film::render(&dir, &plan, &mut |p| json_line(serde_json::json!({ "progress": p })))
+            } else {
+                film::render(&dir, &plan, &mut |_| {})
+            };
+            match (result, json) {
+                (Ok(()), true) => {
+                    json_line(serde_json::json!({ "done": { "film": dir.join(film::FILM), "lengthMs": plan.length_ms } }));
+                    Ok(())
+                }
+                (Ok(()), false) => {
+                    println!("{}", dir.join(film::FILM).display());
+                    Ok(())
+                }
+                (Err(error), true) => {
+                    json_line(serde_json::json!({ "error": format!("{error:#}") }));
+                    std::process::exit(1)
+                }
+                (Err(error), false) => Err(error),
+            }
+        }
+        FilmCommand::List { json } => {
+            let films = film::list(&film::films_dir());
+            if json {
+                println!("{}", serde_json::to_string(&films)?);
+            } else {
+                for f in films {
+                    println!("{} · {}{}", f.path.display(), f.title, if f.film.is_some() { "" } else { " (not made yet)" });
+                }
+            }
+            Ok(())
+        }
+        FilmCommand::Recordings { count, json } => {
+            let recent = home::recent(&handoff::default_captures_dir(), count);
+            if json {
+                println!("{}", serde_json::to_string(&recent)?);
+            } else {
+                for r in recent {
+                    println!("{} · {} · {:.0} s", r.path, r.title, r.duration_ms as f64 / 1_000.0);
+                }
+            }
+            Ok(())
+        }
+        FilmCommand::Open { materials } => {
+            helper::open_windows_from_shell(false);
+            studio::open_studio_app(&resolve(materials))
+        }
+    }
+}
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -2756,7 +2989,11 @@ fn main() -> Result<()> {
             story,
             no_story,
             front,
+            serve,
         } => {
+            if serve {
+                return studio::editor::serve(&bundle);
+            }
             let changes = studio::editor::Changes {
                 preset: preset.as_deref(),
                 text: describe.as_deref(),
@@ -2782,6 +3019,7 @@ fn main() -> Result<()> {
             helper::open_windows_from_shell(front);
             studio::editor::open(&bundle, render.map(|path| (path, at)), || {})
         }
+        Command::Film { command } => film_command(command),
         Command::Sound { command } => match command {
             SoundCommand::Analyze { song } => {
                 let analysis = helper::analyze_song(&song)?;

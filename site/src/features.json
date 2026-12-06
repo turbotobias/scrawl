@@ -974,6 +974,17 @@
       "note": "Studio's Create story button, or scrawl studio B --story | --no-story; the timeline shows its beats and sped pieces; Remove story goes back to the whole recording.",
       "docs": ["README.md#studio", "docs/export-and-retention.md"]
     },
+    {
+      "id": "studio-app",
+      "group": "export",
+      "name": "Scrawl Studio",
+      "says": "An app of its own for making videos: drop captures, clips, pictures, a song and a few lines on its desk, press Make, and it writes the film to the video template (the idea, a steady stretch, one break on the music's drop, a landing, the ask and the name), every beat timed for reading and cut on the beat, renders an MP4 and hands you its score; Scrawl sends it a capture with Open in Studio.",
+      "status": "main",
+      "platforms": ["mac"],
+      "added": "2026-12-06",
+      "note": "~/Applications/Scrawl Studio.app, installed beside Scrawl. Films are folders in ~/Movies/Scrawl Studio (brief.json, score.md, film.mp4). scrawl film new | add | score | make | render | list | recordings | open does the same from a shell.",
+      "docs": ["README.md#scrawl-studio", "docs/studio-app.md"]
+    },
 
     {
       "id": "mac-download",

@@ -901,7 +901,21 @@ fn wav_duration_ms(path: &Path) -> Result<u64> {
 
 /// Runs `scrawl-helper export PLAN`, reading its JSON lines: `{"progress": f}` and a final
 /// `{"done": {...}}`.
+/// Runs a helper render (`export`, `film`) of `plan`, reporting its progress.
+pub fn run_render(command: &str, plan: &Path, background: bool, progress: &mut dyn FnMut(f32)) -> Result<()> {
+    run_helper_command(command, plan, background, progress).map(|_| ())
+}
+
 fn run_helper(plan: &Path, background: bool, progress: &mut dyn FnMut(f32)) -> Result<Done> {
+    run_helper_command("export", plan, background, progress)
+}
+
+fn run_helper_command(
+    name: &str,
+    plan: &Path,
+    background: bool,
+    progress: &mut dyn FnMut(f32),
+) -> Result<Done> {
     let helper = crate::helper::path()?;
     let mut command = if background {
         let mut c = Command::new("/usr/sbin/taskpolicy");
@@ -911,7 +925,7 @@ fn run_helper(plan: &Path, background: bool, progress: &mut dyn FnMut(f32)) -> R
         Command::new(&helper)
     };
     let mut child = command
-        .arg("export")
+        .arg(name)
         .arg(plan)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -572,6 +572,23 @@ fn start_improve(bundle: PathBuf) {
 /// closes. `opened` runs once the window is up, or at once when it can't open (one is already).
 fn start_studio(bundle: PathBuf, opened: impl FnOnce() + Send + 'static) {
     use std::sync::atomic::{AtomicBool, Ordering};
+    // Scrawl Studio, when installed, is an app of its own: the capture goes to it as a new film on
+    // its desk, where the editor is a click away. The editor in here is for a Mac without it.
+    if crate::studio::studio_app().is_some() {
+        let handed = std::thread::Builder::new()
+            .name("scrawl-studio-app".into())
+            .spawn(move || {
+                let bundle = crate::handoff::resolve_bundle_dir(&bundle).unwrap_or(bundle);
+                if let Err(error) = crate::studio::open_studio_app(&[bundle]) {
+                    scrawl_log(format!("Scrawl Studio failed: {error:#}"));
+                }
+                opened();
+            });
+        if let Err(error) = handed {
+            scrawl_log(format!("Scrawl Studio failed: {error:#}"));
+        }
+        return;
+    }
     static OPEN: AtomicBool = AtomicBool::new(false);
     if OPEN.swap(true, Ordering::SeqCst) {
         opened();
@@ -6076,8 +6093,8 @@ fn open_review_window(coord_entity: &Entity<ScrawlCoordinator>, cx: &mut App) {
     // `scrawl preview` from an agent's shell: behind the window in front, without the keys.
     // Windows opened later from its menu are the person's, in front.
     static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let behind = crate::helper::windows_behind()
-        && !OPENED.swap(true, std::sync::atomic::Ordering::AcqRel);
+    let behind =
+        crate::helper::windows_behind() && !OPENED.swap(true, std::sync::atomic::Ordering::AcqRel);
     let _ = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

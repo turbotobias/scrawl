@@ -1362,6 +1362,39 @@ final class StudioWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     model.load(first)
   }
 
+  /// Scrawl Studio's editor process for this window, when Scrawl Studio shows it (one app, many
+  /// windows); nil when the window is this process's own (`scrawl-helper studio`).
+  private var host: StudioHost?
+  /// Scrawl Studio forgets the window when it closes.
+  var onClose: (() -> Void)?
+
+  /// A window Scrawl Studio shows for `host` (`scrawl studio BUNDLE --serve`), whose first line
+  /// was `first`.
+  init(host: StudioHost, first: String) {
+    super.init()
+    self.host = host
+    model.send = { [weak host] message in host?.send(message) }
+    model.load(first)
+  }
+
+  /// Shows a hosted window in front and starts reading its editor's lines.
+  func showHosted() {
+    guard let host else { return }
+    let window = makeWindow()
+    window.delegate = self
+    window.center()
+    window.title = model.title.isEmpty ? "Studio" : model.title
+    self.window = window
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let self, event.window === self.window else { return event }
+      return self.key(event) ? nil : event
+    }
+    let model = model
+    host.readLines { line in model.receive(line: line) }
+  }
+
   private func makeWindow() -> NSWindow {
     let window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 1240, height: 800),
@@ -1413,6 +1446,14 @@ final class StudioWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
 
   func windowWillClose(_: Notification) {
+    if let host {
+      // The editor finishes an export in flight, then ends when its input closes.
+      host.close()
+      if let monitor { NSEvent.removeMonitor(monitor) }
+      monitor = nil
+      onClose?()
+      return
+    }
     keys.handBack()
     exit(0)
   }

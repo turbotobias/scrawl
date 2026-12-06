@@ -7,7 +7,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,7 +27,9 @@ const COALESCE: Duration = Duration::from_millis(700);
 /// Undo steps kept.
 const HISTORY: usize = 200;
 
-type Pipe = Arc<Mutex<ChildStdin>>;
+/// Where the window's messages go: the helper's stdin, or this process's stdout when Scrawl
+/// Studio shows the window (`serve`).
+type Pipe = Arc<Mutex<Box<dyn Write + Send>>>;
 
 fn send(pipe: &Pipe, value: &Value) {
     if let Ok(mut stdin) = pipe.lock() {
@@ -930,7 +932,7 @@ pub fn open(
     opened: impl FnOnce(),
 ) -> Result<()> {
     let mut opened = Some(opened);
-    let result = run(bundle, render, &mut || {
+    let result = run(bundle, render, false, &mut || {
         if let Some(opened) = opened.take() {
             opened();
         }
@@ -941,9 +943,16 @@ pub fn open(
     result
 }
 
+/// The editor for a window Scrawl Studio shows: the same session, its messages on stdout and
+/// the window's requests on stdin. It ends when Studio closes the window (stdin closes).
+pub fn serve(bundle: &Path) -> Result<()> {
+    run(bundle, None, true, &mut || {})
+}
+
 fn run(
     bundle: &Path,
     render: Option<(PathBuf, Option<u64>)>,
+    serve: bool,
     opened: &mut dyn FnMut(),
 ) -> Result<()> {
     let (dir, bundle) = crate::handoff::load_bundle(bundle)?;
@@ -974,22 +983,33 @@ fn run(
     };
     let state = session.state()?;
 
-    let mut command = Command::new(crate::helper::path()?);
-    crate::helper::place(&mut command).arg("studio");
-    if let Some((path, at)) = &render {
-        command.arg("--render").arg(path);
-        if let Some(at) = at {
-            command.arg("--at").arg(at.to_string());
+    let (pipe, stdout, mut child): (Pipe, Box<dyn std::io::Read + Send>, _) = if serve {
+        (
+            Arc::new(Mutex::new(Box::new(std::io::stdout()))),
+            Box::new(std::io::stdin()),
+            None,
+        )
+    } else {
+        let mut command = Command::new(crate::helper::path()?);
+        crate::helper::place(&mut command).arg("studio");
+        if let Some((path, at)) = &render {
+            command.arg("--render").arg(path);
+            if let Some(at) = at {
+                command.arg("--at").arg(at.to_string());
+            }
         }
-    }
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("Could not open Studio")?;
-    let pipe: Pipe = Arc::new(Mutex::new(child.stdin.take().context("No helper stdin")?));
-    let stdout = child.stdout.take().context("No helper stdout")?;
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("Could not open Studio")?;
+        let pipe: Pipe = Arc::new(Mutex::new(Box::new(
+            child.stdin.take().context("No helper stdin")?,
+        )));
+        let stdout = child.stdout.take().context("No helper stdout")?;
+        (pipe, Box::new(stdout), Some(child))
+    };
     send(
         &pipe,
         &json!({
@@ -1269,7 +1289,9 @@ fn run(
     while exporting.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = child.wait();
+    if let Some(child) = child.as_mut() {
+        let _ = child.wait();
+    }
     Ok(())
 }
 
