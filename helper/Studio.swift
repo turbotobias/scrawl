@@ -74,6 +74,26 @@ struct StudioDocument: Decodable {
   var trim: [Double]?
   /// Audio files laid on the timeline, kept whole.
   var sounds: [JSONValue]?
+  /// The story cut from the recording (src/studio/story.rs).
+  var story: StudioStory?
+}
+
+/// A story's shape: its beats in story time, and its pieces.
+struct StudioStory: Decodable, Equatable {
+  struct Beat: Decodable, Equatable {
+    var kind: String
+    var fromMs: Double
+    var toMs: Double
+  }
+
+  struct Segment: Decodable, Equatable {
+    var fromMs: Double
+    var toMs: Double
+    var lengthMs: Double
+  }
+
+  var segments: [Segment]
+  var beats: [Beat]
 }
 
 struct StudioState: Decodable {
@@ -184,6 +204,12 @@ final class StudioModel: ObservableObject {
   @Published var soundError: String?
   @Published var describingSound = false
   @Published var describedSound: StudioDescribed?
+  /// The story the video plays (none: the whole recording).
+  @Published var story: StudioStory?
+  /// Its clock, for the player and the timeline.
+  @Published var storyCut: ExportPlan.Story?
+  /// A story is being made (reading the video's motion takes a few seconds the first time).
+  @Published var makingStory = false
 
   var send: ([String: Any]) -> Void = { emit($0) }
   let box = RenderBox()
@@ -193,6 +219,8 @@ final class StudioModel: ObservableObject {
   private var playerAsset: AVAsset?
   /// The mix playing, none: the recording's own audio.
   private var mixURL: URL?
+  /// The story's cut the player plays, none: the recording as it was.
+  private var playingCut: [[Double]]?
   private var clipQueued: Set<Int> = []
   /// Off for `--render`: a still needs no sound.
   var playsMix = true
@@ -206,6 +234,31 @@ final class StudioModel: ObservableObject {
   private var timeObserver: Any?
 
   var previewAspect: CGFloat { outputSize.width / max(1, outputSize.height) }
+
+  /// How long the timeline is: the story, or the whole recording.
+  var span: Double { storyCut?.lengthMs ?? duration }
+  /// Where playing starts and stops.
+  var playStart: Double { storyCut == nil ? trimStart : 0 }
+  var playEnd: Double { storyCut == nil ? trimEnd : span }
+
+  /// Where video time `v` is on the timeline: itself, or its place in the story (none: cut).
+  func onTimeline(_ v: Double) -> Double? {
+    guard let story else { return v }
+    var at = 0.0
+    for s in story.segments {
+      if s.toMs > s.fromMs, v >= s.fromMs, v <= s.toMs {
+        return at + (v - s.fromMs) / (s.toMs - s.fromMs) * s.lengthMs
+      }
+      at += s.lengthMs
+    }
+    return nil
+  }
+
+  func makeStory() {
+    guard !makingStory else { return }
+    makingStory = true
+    request("makeStory")
+  }
 
   /// The first line: what the window shows before anything changes.
   func load(_ line: String) {
@@ -262,11 +315,15 @@ final class StudioModel: ObservableObject {
         exportState = .failed(error)
       }
     }
+    if let task = object["storyTask"] as? [String: Any], task["done"] != nil {
+      makingStory = false
+    }
     if let error = object["error"] as? String {
       // With a state (the change undone) that state already answered the change in flight.
       if object["state"] == nil { inFlight = max(0, inFlight - 1) }
       describing = false
       describingSound = false
+      makingStory = false
       self.error = error
     }
   }
@@ -289,6 +346,8 @@ final class StudioModel: ObservableObject {
     soundPresets = state.soundPresets ?? []
     soundPreset = state.soundPreset
     reference = state.reference
+    story = state.doc.story
+    storyCut = state.plan.story
     if inFlight == 0 {
       // A slider still moving would jump back to an older value; only settle when caught up.
       quiet = true
@@ -303,10 +362,11 @@ final class StudioModel: ObservableObject {
     outputSize = CGSize(width: state.plan.width, height: state.plan.height)
     if asset == nil { prepare(video: state.plan.video) }
     updatePreview()
-    // A new mix plays once it's made; until then the last one keeps playing.
-    if let sound {
-      if sound.ready { useMix(sound.mix) }
-    } else {
+    // A new mix plays once it's made; until then the last one keeps playing, unless the story
+    // changed under it (the old mix is on the old clock).
+    if let sound, sound.ready {
+      useMix(sound.mix)
+    } else if sound == nil || state.plan.story?.cut != playingCut {
       useMix(nil)
     }
   }
@@ -406,7 +466,7 @@ final class StudioModel: ObservableObject {
       MainActor.assumeIsolated {
         guard let self else { return }
         self.playhead = time.seconds * 1000
-        if self.playing, self.playhead >= self.trimEnd - 1 {
+        if self.playing, self.playhead >= self.playEnd - 1 {
           self.player.pause()
           self.playing = false
         }
@@ -414,35 +474,28 @@ final class StudioModel: ObservableObject {
     }
   }
 
-  /// Plays the video with `path`'s audio instead of its own (none: its own again).
+  /// Plays the video with `path`'s audio instead of its own (none: its own again), cut as the
+  /// story is when there is one.
   func useMix(_ path: String?) {
-    let url = path.map { URL(filePath: $0) }
-    guard playsMix, url != mixURL, let asset else { return }
+    let url = playsMix ? path.map { URL(filePath: $0) } : nil
+    let story = plan?.story
+    guard url != mixURL || story?.cut != playingCut, let asset else { return }
     mixURL = url
+    playingCut = story?.cut
+    let voice = plan.flatMap { plan in plan.audio.map { (URL(filePath: $0), plan.audioStartMs, plan.audioLengthMs) } }
     Task { @MainActor in
       var playable: AVAsset = asset
-      if let url {
-        let made = AVMutableComposition()
-        guard let duration = try? await asset.load(.duration),
-              let video = try? await asset.loadTracks(withMediaType: .video).first,
-              let track = made.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
-              (try? track.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: video, at: .zero)) != nil
-        else {
+      if url != nil || story != nil {
+        guard let made = await Self.compose(asset, story: story, mix: url, voice: voice) else {
           // Not playable: the next state tries again.
           if self.mixURL == url { self.mixURL = nil }
+          if self.playingCut == story?.cut { self.playingCut = nil }
           return
-        }
-        track.preferredTransform = (try? await video.load(.preferredTransform)) ?? .identity
-        let mix = AVURLAsset(url: url)
-        if let audio = try? await mix.loadTracks(withMediaType: .audio).first,
-           let mixDuration = try? await mix.load(.duration),
-           let audioTrack = made.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-          try? audioTrack.insertTimeRange(CMTimeRange(start: .zero, duration: CMTimeMinimum(duration, mixDuration)), of: audio, at: .zero)
         }
         playable = made
       }
-      // A newer mix was asked for while this one was being put together.
-      guard self.mixURL == url else { return }
+      // A newer mix or story was asked for while this one was being put together.
+      guard self.mixURL == url, self.playingCut == story?.cut else { return }
       let wasPlaying = self.playing
       self.player.pause()
       self.playerAsset = playable
@@ -453,6 +506,59 @@ final class StudioModel: ObservableObject {
       self.seek(self.playhead)
       if wasPlaying { self.player.play() }
     }
+  }
+
+  /// The recording's video, cut as `story` is (each piece at its speed, a held frame stretched),
+  /// with `mix` under it, or with a story and no mix, the pieces of `voice` played in real time.
+  static func compose(_ asset: AVAsset, story: ExportPlan.Story?, mix: URL?, voice: (URL, Int, Int)?) async -> AVAsset? {
+    let made = AVMutableComposition()
+    guard let duration = try? await asset.load(.duration),
+          let video = try? await asset.loadTracks(withMediaType: .video).first,
+          let track = made.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+    else { return nil }
+    track.preferredTransform = (try? await video.load(.preferredTransform)) ?? .identity
+    func cm(_ ms: Double) -> CMTime { CMTime(value: CMTimeValue(ms.rounded()), timescale: 1000) }
+    if let story {
+      var at = CMTime.zero
+      for row in story.cut where row.count == 3 {
+        var from = cm(row[0]), span = cm(row[1] - row[0])
+        if span <= .zero {
+          // A held frame: the one just before, stretched.
+          from = CMTimeMaximum(.zero, from - cm(34))
+          span = cm(34)
+        }
+        if from + span > duration { span = duration - from }
+        let length = cm(row[2])
+        guard span > .zero, length > .zero,
+              (try? track.insertTimeRange(CMTimeRange(start: from, duration: span), of: video, at: at)) != nil
+        else { continue }
+        track.scaleTimeRange(CMTimeRange(start: at, duration: span), toDuration: length)
+        at = at + length
+      }
+    } else if (try? track.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: video, at: .zero)) == nil {
+      return nil
+    }
+    let length = track.timeRange.duration
+    guard let audioTrack = made.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { return made }
+    if let mix {
+      let file = AVURLAsset(url: mix)
+      if let audio = try? await file.loadTracks(withMediaType: .audio).first,
+         let mixDuration = try? await file.load(.duration) {
+        try? audioTrack.insertTimeRange(CMTimeRange(start: .zero, duration: CMTimeMinimum(length, mixDuration)), of: audio, at: .zero)
+      }
+    } else if let story, let voice,
+              let audio = try? await AVURLAsset(url: voice.0).loadTracks(withMediaType: .audio).first {
+      let (start, available) = (voice.1, voice.2)
+      for (from, to, at) in story.voiced {
+        let end = min(to, Double(available))
+        guard end > from else { continue }
+        if cm(at) > audioTrack.timeRange.end {
+          audioTrack.insertEmptyTimeRange(CMTimeRange(start: audioTrack.timeRange.end, duration: cm(at) - audioTrack.timeRange.end))
+        }
+        try? audioTrack.insertTimeRange(CMTimeRange(start: cm(Double(start) + from), duration: cm(end - from)), of: audio, at: cm(at))
+      }
+    }
+    return made
   }
 
   private func updatePreview() {
@@ -468,12 +574,13 @@ final class StudioModel: ObservableObject {
     let box = box
     Task {
       guard let made = try? await AVMutableVideoComposition.videoComposition(with: asset, applyingCIFiltersWithHandler: { request in
-        let ms = request.compositionTime.seconds * 1000
+        // The player's time is the story's when there is one; the picture is the video's then.
+        let scene = request.compositionTime.seconds * 1000
         guard let renderer = box.get() else {
           request.finish(with: request.sourceImage, context: box.context)
           return
         }
-        request.finish(with: renderer.frame(source: request.sourceImage, ms: ms), context: box.context)
+        request.finish(with: renderer.frame(source: request.sourceImage, ms: renderer.videoMs(scene), scene: scene), context: box.context)
       }) else { return }
       // The player moved on to another asset (a new mix) meanwhile: that one builds its own.
       guard self.playerAsset === asset else { return }
@@ -495,7 +602,7 @@ final class StudioModel: ObservableObject {
   }
 
   func seek(_ ms: Double, exact: Bool = true) {
-    playhead = max(0, min(duration, ms))
+    playhead = max(0, min(span, ms))
     let time = CMTime(seconds: playhead / 1000, preferredTimescale: 600)
     let tolerance = exact ? CMTime.zero : CMTime(value: 1, timescale: 30)
     player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance)
@@ -506,7 +613,7 @@ final class StudioModel: ObservableObject {
       player.pause()
       playing = false
     } else {
-      if playhead >= trimEnd - 50 || playhead < trimStart { seek(trimStart) }
+      if playhead >= playEnd - 50 || playhead < playStart { seek(playStart) }
       player.play()
       playing = true
     }
@@ -579,6 +686,7 @@ struct StudioView: View {
       Button { model.request("redo") } label: { Image(systemName: "arrow.uturn.forward") }
         .disabled(!model.canRedo)
         .help("Redo (⇧⌘Z)")
+      StoryButton(model: model)
       Button("Reset") { model.request("resetAll") }
         .help("Every setting and zoom back to Studio's defaults")
       ExportButton(model: model)
@@ -599,7 +707,7 @@ struct StudioView: View {
       .buttonStyle(.borderless)
       .keyboardShortcut(.space, modifiers: [])
       .help("Play or pause (Space)")
-      Text("\(clock(model.playhead)) / \(clock(model.trimEnd - model.trimStart))")
+      Text("\(clock(model.playhead)) / \(clock(model.storyCut == nil ? model.trimEnd - model.trimStart : model.span))")
         .font(.system(.callout, design: .monospaced))
         .foregroundStyle(.secondary)
       Spacer()
@@ -622,6 +730,90 @@ func clock(_ ms: Double) -> String {
   let minutes = Int(total) / 60
   let seconds = total - Double(minutes * 60)
   return String(format: "%d:%04.1f", minutes, seconds)
+}
+
+/// Create story: cuts the recording into a story (the quiet left out, the busy sped through, one
+/// break); then Remove story goes back to the whole recording.
+struct StoryButton: View {
+  @ObservedObject var model: StudioModel
+
+  var body: some View {
+    if model.story != nil, !model.makingStory {
+      Button { model.request("clearStory") } label: {
+        Label("Remove story", systemImage: "film.stack")
+      }
+      .help("Back to the whole recording, its zooms and its trim")
+    } else {
+      Button { model.makeStory() } label: {
+        HStack(spacing: 6) {
+          if model.makingStory {
+            ProgressView().controlSize(.small)
+          } else {
+            Image(systemName: "wand.and.stars")
+          }
+          Text(model.makingStory ? "Creating…" : "Create story")
+        }
+      }
+      .disabled(model.makingStory)
+      .help("Cut a story from everything recorded: the words, ink and marks in real time, the quiet left out, busy stretches sped through, and one break that gets the camera's punch in, the zooms and the music's drop")
+    }
+  }
+}
+
+/// The story's beats on the timeline (opening, line, break, landing), with its sped pieces.
+struct StudioStoryLane: View {
+  let story: StudioStory
+  let x: (Double) -> CGFloat
+  let height: CGFloat
+
+  var body: some View {
+    Canvas { ctx, size in
+      for beat in story.beats {
+        let (x0, x1) = (x(beat.fromMs), x(beat.toMs))
+        let rect = CGRect(x: x0, y: 0, width: max(2, x1 - x0 - 1), height: height)
+        let color: Color = switch beat.kind {
+        case "break": accent
+        case "open": .teal.opacity(0.7)
+        case "landing": .indigo.opacity(0.55)
+        default: .secondary.opacity(0.3)
+        }
+        ctx.fill(Path(roundedRect: rect, cornerRadius: 5), with: .color(color))
+        let name = switch beat.kind {
+        case "open": "Opening"
+        case "line": "Line"
+        case "break": "Break"
+        default: "Landing"
+        }
+        if rect.width > 44 {
+          ctx.draw(Text(name).font(.system(size: 10, weight: .semibold)).foregroundColor(.white),
+                   at: CGPoint(x: rect.minX + 7, y: rect.midY), anchor: .leading)
+        }
+      }
+      // Sped pieces: a hatch and how much faster.
+      var at = 0.0
+      for s in story.segments {
+        defer { at += s.lengthMs }
+        let speed = (s.toMs - s.fromMs) / max(1, s.lengthMs)
+        guard s.toMs > s.fromMs, speed > 1.05 else { continue }
+        let (x0, x1) = (x(at), x(at + s.lengthMs))
+        var hatch = Path()
+        var hx = x0
+        while hx < x1 {
+          hatch.move(to: CGPoint(x: hx, y: height))
+          hatch.addLine(to: CGPoint(x: min(x1, hx + 6), y: height - 6))
+          hx += 4
+        }
+        ctx.stroke(hatch, with: .color(.white.opacity(0.7)), lineWidth: 1)
+        if x1 - x0 > 22 {
+          ctx.draw(Text(String(format: "%.0f×", speed)).font(.system(size: 8, weight: .bold)).foregroundColor(.white),
+                   at: CGPoint(x: (x0 + x1) / 2, y: 6), anchor: .top)
+        }
+      }
+      _ = size
+    }
+    .frame(height: height)
+    .allowsHitTesting(false)
+  }
 }
 
 struct ExportButton: View {
@@ -744,9 +936,10 @@ struct StudioTimeline: View {
   var body: some View {
     GeometryReader { geo in
       let width = geo.size.width
-      let x = { (t: Double) -> CGFloat in CGFloat(t / model.duration) * width }
-      let t = { (x: CGFloat) -> Double in Double(max(0, min(width, x)) / max(1, width)) * model.duration }
+      let x = { (t: Double) -> CGFloat in CGFloat(t / model.span) * width }
+      let t = { (x: CGFloat) -> Double in Double(max(0, min(width, x)) / max(1, width)) * model.span }
       let trim = trimDrag ?? (model.trimStart, model.trimEnd)
+      let story = model.story != nil && model.storyCut != nil
       ZStack(alignment: .topLeading) {
         // Ruler: click or drag to move the playhead.
         ruler(width: width)
@@ -756,18 +949,24 @@ struct StudioTimeline: View {
             model.seek(t(value.location.x), exact: false)
           }.onEnded { value in model.seek(t(value.location.x)) })
 
-        // Zoom lane.
-        lane(label: "Zoom")
-          .offset(y: rulerHeight + 6)
-          .frame(height: laneHeight)
-          .contentShape(Rectangle())
-          .onTapGesture(count: 2) { location in model.addZoom(at: t(location.x)) }
-          .onTapGesture {
-            model.selected = nil
-            model.selectedClip = nil
+        if story, let shape = model.story {
+          // The story's shape in place of the zooms (they are the break's).
+          StudioStoryLane(story: shape, x: x, height: laneHeight - 6)
+            .offset(y: rulerHeight + 9)
+        } else {
+          // Zoom lane.
+          lane(label: "Zoom")
+            .offset(y: rulerHeight + 6)
+            .frame(height: laneHeight)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { location in model.addZoom(at: t(location.x)) }
+            .onTapGesture {
+              model.selected = nil
+              model.selectedClip = nil
+            }
+          ForEach(Array(model.timeline.enumerated()), id: \.offset) { index, zoom in
+            zoomBlock(index: index, zoom: zoom, x: x, t: t)
           }
-        ForEach(Array(model.timeline.enumerated()), id: \.offset) { index, zoom in
-          zoomBlock(index: index, zoom: zoom, x: x, t: t)
         }
 
         // What happened: clicks, scrolls, keys, ink, and what was said.
@@ -784,16 +983,18 @@ struct StudioTimeline: View {
             .allowsHitTesting(false)
         }
 
-        // Trimmed-off parts.
-        Rectangle().fill(Color.black.opacity(0.35))
-          .frame(width: max(0, x(trim.0)))
-          .allowsHitTesting(false)
-        Rectangle().fill(Color.black.opacity(0.35))
-          .frame(width: max(0, width - x(trim.1)))
-          .offset(x: x(trim.1))
-          .allowsHitTesting(false)
-        trimHandle(at: x(trim.0), leading: true, t: t)
-        trimHandle(at: x(trim.1), leading: false, t: t)
+        // Trimmed-off parts (a story is cut already).
+        if !story {
+          Rectangle().fill(Color.black.opacity(0.35))
+            .frame(width: max(0, x(trim.0)))
+            .allowsHitTesting(false)
+          Rectangle().fill(Color.black.opacity(0.35))
+            .frame(width: max(0, width - x(trim.1)))
+            .offset(x: x(trim.1))
+            .allowsHitTesting(false)
+          trimHandle(at: x(trim.0), leading: true, t: t)
+          trimHandle(at: x(trim.1), leading: false, t: t)
+        }
 
         // Playhead.
         Rectangle().fill(Color.accentColor)
@@ -820,7 +1021,7 @@ struct StudioTimeline: View {
 
   private func ruler(width: CGFloat) -> some View {
     Canvas { ctx, size in
-      let seconds = model.duration / 1000
+      let seconds = model.span / 1000
       let step: Double = seconds > 120 ? 15 : seconds > 50 ? 5 : seconds > 12 ? 2 : 1
       var s = 0.0
       while s <= seconds {
@@ -896,7 +1097,8 @@ struct StudioTimeline: View {
   private func activity(x: @escaping (Double) -> CGFloat) -> some View {
     Canvas { ctx, size in
       for words in model.words {
-        let rect = CGRect(x: x(words.t0), y: 18, width: max(2, x(words.t1) - x(words.t0)), height: 14)
+        guard let t0 = model.onTimeline(words.t0), let t1 = model.onTimeline(words.t1) else { continue }
+        let rect = CGRect(x: x(t0), y: 18, width: max(2, x(t1) - x(t0)), height: 14)
         ctx.fill(Path(roundedRect: rect, cornerRadius: 3), with: .color(.secondary.opacity(0.16)))
         if rect.width > 40 {
           ctx.draw(Text(words.text).font(.system(size: 9)).foregroundColor(.secondary),
@@ -911,7 +1113,8 @@ struct StudioTimeline: View {
         case "ink": .red
         default: .secondary
         }
-        let px = x(event.t)
+        guard let at = model.onTimeline(event.t) else { continue }
+        let px = x(at)
         ctx.fill(Path(roundedRect: CGRect(x: px - 1, y: 2, width: 2, height: 12), cornerRadius: 1), with: .color(color.opacity(0.85)))
       }
       _ = size

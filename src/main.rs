@@ -538,7 +538,7 @@ enum Command {
         /// Draw the window to this PNG and exit, for checking the layout.
         #[arg(long, hide = true)]
         render: Option<PathBuf>,
-        /// With `--render` or `--still`, the moment shown (video ms).
+        /// With `--render` or `--still`, the moment shown (video ms; story ms with a story).
         #[arg(long)]
         at: Option<u64>,
         /// Put the recording in a 3D environment from a preset (`Studio`, `Night desk`, `Neon`,
@@ -569,6 +569,14 @@ enum Command {
         /// Render the sound (music, effects and voice, as the export mixes it) to this WAV.
         #[arg(long)]
         mix: Option<PathBuf>,
+        /// Cut a story from everything recorded (the words, ink, input, marks and how the
+        /// screen moves): the quiet left out, busy stretches sped through, a steady line, one
+        /// break and a landing. Saved without opening the window.
+        #[arg(long, conflicts_with = "no_story")]
+        story: bool,
+        /// Back to the whole recording.
+        #[arg(long)]
+        no_story: bool,
         /// Open the window in front with the keys. Without it, a window opened from an agent's
         /// shell (no terminal) goes just behind the window in front.
         #[arg(long)]
@@ -2737,6 +2745,8 @@ fn main() -> Result<()> {
             sound_describe,
             reference,
             mix,
+            story,
+            no_story,
             front,
         } => {
             let changes = studio::editor::Changes {
@@ -2745,6 +2755,7 @@ fn main() -> Result<()> {
                 sound: sound.as_deref(),
                 sound_text: sound_describe.as_deref(),
                 reference: reference.as_deref(),
+                story: (story || no_story).then_some(story),
             };
             if changes.any() {
                 println!("{}", studio::editor::change_all(&bundle, &changes)?);

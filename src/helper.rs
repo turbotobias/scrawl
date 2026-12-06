@@ -88,6 +88,17 @@ pub fn render_sound(
     Ok(result?.analysis)
 }
 
+/// How much `video`'s picture changes, about five times a second: `(video ms, mean difference
+/// 0–1)` between each sample and the one before.
+pub fn motion(video: &Path) -> Result<Vec<(u64, f32)>> {
+    #[derive(Deserialize)]
+    struct Out {
+        samples: Vec<(u64, f32)>,
+    }
+    let out: Out = run_json(&[os("motion"), video.as_os_str()], Duration::from_secs(600))?;
+    Ok(out.samples)
+}
+
 /// What a song is like (tempo, key, chords, groove, energy, tone), for making music like it.
 pub fn analyze_song(song: &Path) -> Result<crate::studio::music::Analysis> {
     run_json(

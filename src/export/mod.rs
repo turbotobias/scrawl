@@ -120,6 +120,21 @@ pub struct Plan {
     /// The 3D world around the picture (Studio's environment), in place of `frame`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<crate::studio::environment::EnvironmentPlan>,
+    /// The story cut (Studio's Create story): the output runs on its clock.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub story: Option<StoryPlan>,
+}
+
+/// A story's cut for the helper.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoryPlan {
+    /// The video's pieces in order, `[from, to, length]` (`studio::story::Segment`).
+    pub cut: Vec<[u64; 3]>,
+    pub length_ms: u64,
+    /// The audio file is the recording's own, so only the pieces played in real time sound,
+    /// each at its place in the story. Otherwise it is on the story's clock already (the mix).
+    pub audio_cut: bool,
 }
 
 /// The drawn pointer (`studio::cursor::frames`).
@@ -413,6 +428,22 @@ fn sound_plan(
     }
     let offset = bundle.video_offset_ms;
     let video = |t: u64| t.checked_sub(offset);
+    // With a story everything is on its clock; what it leaves out makes no sound.
+    let story = doc.story.as_ref().filter(|s| !s.segments.is_empty());
+    let at = |t: u64| match story {
+        Some(story) => story.to_story(t as f64).map(|s| s.round() as u64),
+        None => Some(t),
+    };
+    let span = |(a, b): (u64, u64)| match story {
+        Some(story) => {
+            let (a, b) = (
+                story.to_story_near(a as f64).round() as u64,
+                story.to_story_near(b as f64).round() as u64,
+            );
+            (b > a).then_some((a, b))
+        }
+        None => Some((a, b)),
+    };
     let events = bundle
         .events
         .iter()
@@ -423,26 +454,33 @@ fn sound_plan(
             InteractionEvent::Scroll { t, .. } => Some((*t, Event::Scroll)),
             _ => None,
         })
-        .filter_map(|(t, e)| video(t).map(|t| (t, e)))
+        .filter_map(|(t, e)| at(video(t)?).map(|t| (t, e)))
         .collect();
     let strokes = bundle
         .strokes
         .iter()
-        .filter_map(|s| Some((video(s.t0)?, video(s.t1.max(s.t0))?)))
+        .filter_map(|s| span((video(s.t0)?, video(s.t1.max(s.t0))?)))
         .collect();
     let speech = bundle
         .transcript
         .segments
         .iter()
         .filter(|s| !s.text.trim().is_empty())
-        .filter_map(|s| Some((s.t0.saturating_sub(offset), video(s.t1)?)))
+        .filter_map(|s| span((s.t0.saturating_sub(offset), video(s.t1)?)))
         .collect();
+    let (length_ms, start_ms, end_ms) = match story {
+        Some(story) => (story.length_ms(), 0, story.length_ms()),
+        None => (source.probe.duration_ms, start_ms, end_ms),
+    };
     let input = Input {
         sound,
-        length_ms: source.probe.duration_ms,
+        length_ms,
         start_ms,
         end_ms,
-        zooms: zooms.iter().map(|p| (p.zoom.start, p.zoom.end)).collect(),
+        zooms: zooms
+            .iter()
+            .filter_map(|p| span((p.zoom.start, p.zoom.end)))
+            .collect(),
         events,
         strokes,
         speech,
@@ -450,6 +488,10 @@ fn sound_plan(
         reference: doc.reference.as_ref().map(|r| &r.analysis),
         clips: &doc.sounds,
         voice: source.audio.clone(),
+        voice_cut: story.map(crate::studio::story::Story::voiced),
+        accent: story
+            .and_then(|s| s.beat(crate::studio::story::BeatKind::Break))
+            .map(|b| b.from_ms),
     };
     Some(compose(&input))
 }
@@ -517,6 +559,9 @@ pub fn build(
         30.0
     };
     let studio = options.studio.as_ref();
+    let story = studio
+        .and_then(|doc| doc.story.as_ref())
+        .filter(|s| !s.segments.is_empty());
     let environment = studio
         .map(|doc| doc.settings.environment)
         .filter(|env| env.on);
@@ -598,7 +643,12 @@ pub fn build(
         Some(doc) => {
             let params = doc.settings.camera();
             let auto = camera::auto_zooms(&input, &params);
-            let placed = doc.timeline(&auto);
+            let mut placed = doc.timeline(&auto);
+            // A story keeps its zooms for the break: the line stays steady.
+            if let Some(story) = story {
+                let [a, b] = story.break_video;
+                placed.retain(|p| p.zoom.start < b && p.zoom.end > a);
+            }
             let zooms: Vec<camera::Zoom> = placed.iter().map(|p| p.zoom).collect();
             (Some(camera::plan_with(&input, &params, &zooms)), placed)
         }
@@ -664,7 +714,14 @@ pub fn build(
     let ink = ink::plan(bundle, video_px, layers);
     let sound = studio.and_then(|doc| sound_plan(source, bundle, doc, &zooms, (start_ms, end_ms)));
     let (audio, audio_start, audio_length) = match (&sound, &source.audio) {
+        (Some(sound), _) if story.is_some() => {
+            (Some(sound.mix_path()), 0, story.map_or(0, |s| s.length_ms()))
+        }
         (Some(sound), _) => (Some(sound.mix_path()), start_ms, end_ms - start_ms),
+        // Cut by the helper: from where video 0 is in the file, as long as it lasts.
+        (None, Some((path, start, length))) if story.is_some() => {
+            (Some(path.clone()), *start, *length)
+        }
         (None, Some((path, start, length))) => {
             let kept = (*length).min(end_ms).saturating_sub(start_ms);
             if kept > 0 {
@@ -676,14 +733,33 @@ pub fn build(
         (None, None) => (None, 0, 0),
     };
     let environment = environment.zip(environment_picture).map(|(env, picture)| {
-        crate::studio::environment::plan(
-            &env,
-            picture,
-            width as f32 / height.max(1) as f32,
-            start_ms,
-            end_ms,
-            &|t| crate::studio::environment::zoom_between(&deep_zooms, t),
-        )
+        let aspect = width as f32 / height.max(1) as f32;
+        match story {
+            // On the story's clock, moved by its shape.
+            Some(story) => crate::studio::environment::plan(
+                &env,
+                picture,
+                aspect,
+                0,
+                story.length_ms(),
+                &|t| crate::studio::environment::zoom_between(&deep_zooms, story.to_video(t)),
+                Some(&|t| story.camera_shape(t)),
+            ),
+            None => crate::studio::environment::plan(
+                &env,
+                picture,
+                aspect,
+                start_ms,
+                end_ms,
+                &|t| crate::studio::environment::zoom_between(&deep_zooms, t),
+                None,
+            ),
+        }
+    });
+    let story_plan = story.map(|story| StoryPlan {
+        cut: story.rows(),
+        length_ms: story.length_ms(),
+        audio_cut: sound.is_none(),
     });
     Ok(Built {
         plan: Plan {
@@ -705,6 +781,7 @@ pub fn build(
             cursor,
             frame,
             environment,
+            story: story_plan,
         },
         crop,
         camera_moves,
@@ -760,8 +837,8 @@ pub fn export(
     })
 }
 
-/// The finished frame at `at_ms` (video clock; the trim's start when absent) as a PNG: what the
-/// export shows then, environment and all.
+/// The finished frame at `at_ms` (video clock, or story time with a story; the start when
+/// absent) as a PNG: what the export shows then, environment and all.
 pub fn still(
     dir: &Path,
     bundle: &ScrawlBundle,
@@ -771,7 +848,12 @@ pub fn still(
 ) -> Result<()> {
     let source = Source::open(dir, bundle)?;
     let built = build(&source, bundle, options, png)?;
-    let at = at_ms.unwrap_or(built.plan.start_ms);
+    // A story's still is at story time.
+    let at = at_ms.unwrap_or(if built.plan.story.is_some() {
+        0
+    } else {
+        built.plan.start_ms
+    });
     let plan_path =
         std::env::temp_dir().join(format!("scrawl-still-{}.json", crate::make_bundle_id()));
     std::fs::write(&plan_path, serde_json::to_vec(&built.plan)?)?;

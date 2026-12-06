@@ -1990,6 +1990,8 @@ pub fn geometry(env: &Environment, aspect: f32) -> Geometry {
 
 /// How far a zoom has the 3D camera go in, and toward where on the screen: `(scale, uv)`.
 pub type ZoomAt<'a> = &'a dyn Fn(f64) -> (f32, [f32; 2]);
+/// A story's shape at a time: `[distance ×, turn °, lift °]` (`story::Story::camera_shape`).
+pub type ShapeAt<'a> = &'a dyn Fn(f64) -> [f32; 3];
 
 fn direction(az: f32, el: f32) -> V {
     let (sa, ca) = az.to_radians().sin_cos();
@@ -2095,6 +2097,7 @@ pub fn camera_keys(
     start_ms: u64,
     end_ms: u64,
     zoom_at: ZoomAt,
+    shape: Option<ShapeAt>,
 ) -> Vec<[f32; 8]> {
     let cam = &env.camera;
     let screen = &geometry.screen;
@@ -2149,7 +2152,19 @@ pub fn camera_keys(
         let secs = t as f32 / 1000.0;
         let tau = std::f32::consts::TAU;
         let (mut az, mut el, mut dist) = (cam.orbit, height, fit);
-        match cam.motion {
+        // A story's shape moves the camera in place of its motion.
+        let motion = if shape.is_some() {
+            Motion::Still
+        } else {
+            cam.motion
+        };
+        if let Some(shape) = shape {
+            let [d, turn, lift] = shape(t);
+            dist *= d;
+            az += turn;
+            el = (el + lift).max(2.0);
+        }
+        match motion {
             Motion::Still => {}
             Motion::Drift => {
                 az += a * 7.0 * (tau * secs / 11.0).sin();
@@ -2267,11 +2282,12 @@ pub fn plan(
     start_ms: u64,
     end_ms: u64,
     zoom_at: ZoomAt,
+    shape: Option<ShapeAt>,
 ) -> EnvironmentPlan {
     let env = env.clamped();
     let aspect = picture[0].max(1) as f32 / picture[1].max(1) as f32;
     let geometry = geometry(&env, aspect);
-    let keys = camera_keys(&env, &geometry, out_aspect, start_ms, end_ms, zoom_at);
+    let keys = camera_keys(&env, &geometry, out_aspect, start_ms, end_ms, zoom_at, shape);
     let l = &env.light;
     let w = &env.world;
     let lin = |rgb: Rgb, k: f32| mul(rgb.linear(), k);
@@ -2541,7 +2557,7 @@ mod tests {
         env.camera.motion = Motion::Still;
         let g = geometry(&env, 16.0 / 10.0);
         let none = |_: f64| (1.0, [0.5, 0.5]);
-        let keys = camera_keys(&env, &g, 16.0 / 9.0, 0, 3_000, &none);
+        let keys = camera_keys(&env, &g, 16.0 / 9.0, 0, 3_000, &none, None);
         assert_eq!(keys.len(), 91);
         assert_eq!(keys[0][0], 0.0);
         assert_eq!(keys.last().unwrap()[0], 3_000.0);
@@ -2575,7 +2591,7 @@ mod tests {
         // A 2× zoom at the top left halves the distance and aims halfway from the middle of the
         // whole to the screen, into that quarter.
         let zoomed = |_: f64| (2.0, [0.0, 0.0]);
-        let keys = camera_keys(&env, &g, 16.0 / 9.0, 0, 100, &zoomed);
+        let keys = camera_keys(&env, &g, 16.0 / 9.0, 0, 100, &zoomed, None);
         let eye2 = [keys[0][1], keys[0][2], keys[0][3]];
         let target2 = [keys[0][4], keys[0][5], keys[0][6]];
         let d2 = dot(sub(eye2, target2), sub(eye2, target2)).sqrt();
@@ -2649,7 +2665,7 @@ mod tests {
         for motion in Motion::ALL {
             env.camera.motion = motion;
             env.camera.amount = 1.0;
-            let keys = camera_keys(&env, &g, 1.6, 0, 8_000, &none);
+            let keys = camera_keys(&env, &g, 1.6, 0, 8_000, &none, None);
             let moved = keys
                 .windows(2)
                 .any(|w| (1..4).any(|i| (w[0][i] - w[1][i]).abs() > 1e-4));

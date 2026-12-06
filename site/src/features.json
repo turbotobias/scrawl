@@ -934,7 +934,7 @@
       "id": "studio-environment",
       "group": "export",
       "name": "Studio environments",
-      "says": "Puts the recording on the screen of a card, laptop, display, phone or tablet in a lit 3D scene (backdrop, reflective floor and shadow, screen glow, fog, grid, particles, depth of field, bloom), with a camera that drifts, orbits or pushes in and flies in for the zooms; nine presets, your own saved presets, every property adjustable, and a description in words (the on-device model reads what the word list doesn't).",
+      "says": "Puts the recording on the screen of a card, laptop, display, phone or tablet in a lit 3D scene at real scale (an iPhone on a stand or lying on a table, a ground of concrete, boards or tiles running to a horizon of hills under a sky and sun, reflections, contact shadows, haze, screen glow, depth of field, bloom), with a camera that drifts, orbits or pushes in and flies in for the zooms; nine presets, your own saved presets, every property adjustable, and a description in words (the on-device model reads what the word list doesn't).",
       "status": "experiment:studio",
       "platforms": ["mac"],
       "added": "2026-12-06",
@@ -950,6 +950,17 @@
       "platforms": ["mac"],
       "added": "2026-12-06",
       "note": "In Studio's Sound section and the timeline's sound lane; scrawl studio B --sound STYLE | --sound-describe TEXT | --reference SONG | --mix OUT.wav; scrawl sound analyze SONG | split SONG. Saved presets live in studio-sound-presets.json beside the config.",
+      "docs": ["README.md#studio", "docs/export-and-retention.md"]
+    },
+    {
+      "id": "studio-story",
+      "group": "export",
+      "name": "Studio story",
+      "says": "Create story cuts a capture into a short film from everything it recorded (words, ink, clicks, marks and how the screen moves): what's said and drawn in real time, the quiet left out, scrolling sped through, an opening, a steady line, one break that gets the camera's cut close, the zooms and the music's drop, and a landing that holds.",
+      "status": "experiment:studio",
+      "platforms": ["mac"],
+      "added": "2026-12-06",
+      "note": "Studio's Create story button, or scrawl studio B --story | --no-story; the timeline shows its beats and sped pieces; Remove story goes back to the whole recording.",
       "docs": ["README.md#studio", "docs/export-and-retention.md"]
     },
 

@@ -14,6 +14,7 @@
 //   scrawl-helper shrink MOVIE --out FILE.mov [--max-edge PX] [--bitrate BPS]   HEVC copy, same timeline
 //   scrawl-helper export PLAN.json                      shareable .mp4: crop/camera, burned-in ink, audio (Export.swift)
 //   scrawl-helper sound PLAN.json --out MIX.wav [--analyze]   Studio's music, effects and voice, mixed (Sound.swift)
+//   scrawl-helper motion VIDEO                          how much the picture changes, 5 times a second (Story.swift)
 //   scrawl-helper analyze-song FILE                     a song's tempo, key, chords, groove and energy (SoundAnalysis.swift)
 //   scrawl-helper split-audio FILE --out-dir DIR        a song as drums, harmonic, bass, center and sides WAVs
 //   scrawl-helper permissions                           what Scrawl has been granted, as JSON
@@ -189,6 +190,9 @@ case "sound":
   guard arguments.count >= 2, let out = option("--out", in: arguments) else { fail("sound needs PLAN.json --out MIX.wav") }
   let analyze = arguments.contains("--analyze")
   runAsync { emit(try await SoundRenderer.run(plan: URL(filePath: arguments[1]), out: URL(filePath: out), analyze: analyze)) }
+case "motion":
+  guard arguments.count >= 2 else { fail("motion needs VIDEO") }
+  runAsync { emit(try await ScreenMotion.run(video: URL(filePath: arguments[1]))) }
 case "analyze-song":
   guard arguments.count >= 2 else { fail("analyze-song needs FILE") }
   runAsync { emit(try await SongAnalysis.run(URL(filePath: arguments[1]))) }

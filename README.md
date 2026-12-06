@@ -840,6 +840,7 @@ scrawl export latest --studio --out demo.mp4
 scrawl studio latest --preset "Night desk" # the recording on a laptop in a 3D scene
 scrawl studio latest --describe "a phone on a teal floor, warm light from the left, slow orbit"
 scrawl studio latest --still frame.png --at 4000
+scrawl studio latest --story               # cut a story from everything recorded
 ```
 
 The camera is planned ahead: it holds still while what the pointer goes to stays in view, and when
@@ -857,10 +858,14 @@ or square, 1080p to 4K, 60 or 30 fps). ⌘Z undoes. Edits are saved in the bundl
 changing a setting regenerates the automatic zooms but keeps the ones you placed.
 
 **Environment.** Instead of the flat wallpaper, the recording can play on the screen of a device (a
-card, laptop, display, phone or tablet) standing in a lit 3D scene: a backdrop, a floor that reflects
-and takes the shadow, the screen's light on what's near it, fog, a grid, particles, depth of field,
-bloom, vignette and grain, and a camera that drifts, orbits, pushes in or rises, and flies in toward
-the screen for the zooms. Pick a preset (Studio, Night desk, Neon, Gallery, Sunset, Deep space, Paper,
+card, laptop, display, phone or tablet) in a lit 3D scene. The phone is an iPhone at real size: a
+titanium frame, the Dynamic Island, the camera plateau and its lenses, the buttons. It rests the way a
+phone does: on a stand, lying on a table on its camera bump, or floating. The ground runs to a
+horizon of hills under a sky with a sun, in concrete, wooden boards or tiles at their real scale. It
+reflects the device and takes its contact shadow, and haze thickens with distance. There are also the
+screen's light on what's near it, fog, a grid, particles, depth of field, bloom, vignette and grain.
+The camera drifts, orbits, pushes in or rises, and flies in toward the screen for the zooms. A scene
+in the recording's own shape is 16:9, because a phone's own shape leaves no room for the world. Pick a preset (Studio, Night desk, Neon, Gallery, Sunset, Deep space, Paper,
 Blueprint, Phone hero), describe what you want in words, or change any of its forty properties; drag
 the preview to turn the camera. Save the result as your own preset. A description is read by Scrawl's
 own word list, and the words it doesn't know by Apple's on-device model, when the Mac has one.
@@ -878,6 +883,16 @@ tempo, key, chord loop, groove and brightness (never its melody); *Closest of 6*
 keeps the one most like it. Drop audio files on the timeline to lay them in (level, pitch, speed,
 fades, loop, reverse, on the beat). Everything is synthesized and mixed on the Mac; the preview plays
 the mix once it's made, and the export uses it.
+
+**Story.** *Create story* cuts the capture into a short film from everything it recorded: the words,
+the ink, the clicks, the marks and how the screen moves. What is said and drawn plays in real time.
+A quiet stretch where nothing moves is left out, a busy one (scrolling) is sped through, and the
+least telling moments go first when the cut is over its length, about half the recording and at most
+a minute. The film is shaped the way a good short is: an opening, then a steady line where the camera
+pushes in slowly, then one break, the largest change in the recording. The break gets the strongest
+moves: the camera cuts close, the only zooms, and the music's drop. Then a landing that eases out and
+holds on the last frame. The timeline shows the story's beats and how much faster each sped piece
+plays. *Remove story* goes back to the whole recording, its zooms and its trim.
 
 ## Keeping captures small
 

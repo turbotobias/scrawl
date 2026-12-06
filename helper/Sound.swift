@@ -86,6 +86,9 @@ struct SoundPlanFile: Decodable {
     let pitch: Double
     let gain: Double
     let scale: [Int]
+    /// A story's cut: `[from, to, at]`, each piece of the voice played in real time and where it
+    /// goes (story time).
+    let cut: [[Double]]?
   }
 
   struct Mix: Decodable {
@@ -481,12 +484,29 @@ enum SoundRenderer {
 
   static func processVoice(_ v: SoundPlanFile.Voice, windowStartMs: Double, count: Int) async throws -> [Float] {
     let file = try await decodeAudio(URL(filePath: v.path), channels: 1)[0]
-    let from = Int((v.startMs + windowStartMs) / 1000 * soundRate)
-    let usable = Int(v.lengthMs / 1000 * soundRate) - Int(windowStartMs / 1000 * soundRate)
     var x = [Float](repeating: 0, count: count)
-    for i in 0..<min(count, max(0, usable)) {
-      let j = from + i
-      if j >= 0, j < file.count { x[i] = file[j] }
+    if let cut = v.cut {
+      // A story: each piece at its place, faded over 5 ms at its edges so a cut never clicks.
+      let last = min(file.count, Int((v.startMs + v.lengthMs) / 1000 * soundRate))
+      let edge = Int(0.005 * soundRate)
+      for row in cut where row.count == 3 {
+        let src = Int((v.startMs + row[0]) / 1000 * soundRate)
+        let dst = Int((row[2] - windowStartMs) / 1000 * soundRate)
+        let n = Int((row[1] - row[0]) / 1000 * soundRate)
+        for i in 0..<max(0, n) {
+          let (j, k) = (src + i, dst + i)
+          guard j >= 0, j < last, k >= 0, k < count else { continue }
+          let fade = Float(min(1, Double(min(i, n - 1 - i)) / Double(max(1, edge))))
+          x[k] = file[j] * fade
+        }
+      }
+    } else {
+      let from = Int((v.startMs + windowStartMs) / 1000 * soundRate)
+      let usable = Int(v.lengthMs / 1000 * soundRate) - Int(windowStartMs / 1000 * soundRate)
+      for i in 0..<min(count, max(0, usable)) {
+        let j = from + i
+        if j >= 0, j < file.count { x[i] = file[j] }
+      }
     }
     // Off: no cleaning or tone, though a pitch or tuning asked for still happens.
     let off = v.chain == "off"

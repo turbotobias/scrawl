@@ -75,6 +75,7 @@ scrawl export <bundle> [--out demo.mp4] [--zoom] [--crop auto|full|x,y,w,h] [--s
 scrawl studio <bundle> --preset Neon                 # Studio: the recording on a device in a 3D scene
 scrawl studio <bundle> --describe "a laptop on a walnut desk, light from the left, slow orbit"
 scrawl studio <bundle> --still frame.png --at 4000   # the finished Studio frame at 4 s, to look at
+scrawl studio <bundle> --story                       # Studio: cut a story (the quiet out, busy parts sped, one break)
 scrawl studio <bundle> --sound Lo-fi --mix mix.wav   # Studio: music, effects and the voice, rendered to a WAV
 scrawl studio <bundle> --sound-describe "upbeat house, no melody, auto-tune my voice" --reference song.m4a
 scrawl sound analyze song.m4a                        # a song's tempo, key, chords, groove and energy (JSON)
@@ -85,6 +86,7 @@ scrawl export <bundle> --studio --out demo.mp4       # the video with its Studio
 - `send` without `--session` goes to the session the capture was addressed to (the `For session:` line), and otherwise to the most recently active session. With a recorded destination it refuses a different `--session` unless you pass `--reroute`, so check with the person before rerouting.
 - `export` writes one `.mp4` with the ink and clicks burned in and the audio in sync (default `~/Movies/Scrawl/<bundle>.mp4`). `--zoom` eases in toward the activity. `--no-ink`, `--no-clicks`, `--hevc` and `--fps` are also available.
 - `studio --preset` and `--describe` change the capture's Studio edit (`studio.json`) without opening a window and print what changed; `--preset Flat` takes the 3D environment off. A description names the device (laptop, phone, display, tablet, card), colours ("a teal floor", "purple to orange backdrop"), light ("warm light from the left", "dramatic"), the world ("fog", "stars", "a grid", "no floor"), the camera ("slow orbit", "35mm", "from above") and the finish ("more bloom", "no grain"). Words it doesn't know go to Apple's on-device model when the Mac has one. Check the result with `--still` before exporting.
+- `studio --story` cuts the capture into a short story and prints its length, its pieces and where its break is; `--no-story` goes back to the whole recording. With a story, `--still --at` is story time. Look at a few stills across the break before exporting.
 - `studio --sound STYLE` (Ambient, Lo-fi, Upbeat, House, Synthwave, Cinematic, Trap, Drum & bass, Piano, Chiptune, or `None` for the recording's own audio) and `--sound-describe` set the score and the voice the same way; `--reference SONG` makes the music like that song (tempo, key, chords, groove; never its melody); `--mix OUT.wav` renders what the export will use. Don't play it aloud from a script; measure it (`scrawl sound analyze`) instead.
 - Video and audio go to the Trash 7 days after a capture unless the person changed that in Settings. After that `zoom`, `frames` and `export` can't read the video, but `frames/`, the contact sheet and `scrawl.json` remain.
 - `scrawl <command> --help` lists every flag, and `scrawl skill` prints this guide as the installed version knows it.

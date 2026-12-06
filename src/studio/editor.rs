@@ -391,6 +391,8 @@ pub struct Changes<'a> {
     pub sound: Option<&'a str>,
     pub sound_text: Option<&'a str>,
     pub reference: Option<&'a Path>,
+    /// Make a story (`scrawl studio --story`), or go back to the whole recording.
+    pub story: Option<bool>,
 }
 
 impl Changes<'_> {
@@ -400,6 +402,7 @@ impl Changes<'_> {
             || self.sound.is_some()
             || self.sound_text.is_some()
             || self.reference.is_some()
+            || self.story.is_some()
     }
 }
 
@@ -408,9 +411,23 @@ impl Changes<'_> {
 /// Returns what changed, as lines.
 pub fn change_all(bundle: &Path, changes: &Changes) -> Result<String> {
     let (preset, text) = (changes.preset, changes.text);
-    let (dir, _) = crate::handoff::load_bundle(bundle)?;
+    let (dir, loaded) = crate::handoff::load_bundle(bundle)?;
     let mut doc = Doc::load(&dir);
     let mut lines = Vec::new();
+    match changes.story {
+        Some(true) => {
+            let source = export::Source::open(&dir, &loaded)?;
+            let duration = source.probe.duration_ms;
+            let story = super::story::create(&source.video, duration, &loaded, doc.trim);
+            lines.push(story.summary(duration));
+            tell_story(&mut doc, story);
+        }
+        Some(false) => {
+            doc.story = None;
+            lines.push("Story: off, the whole recording".into());
+        }
+        None => {}
+    }
     if let Some(song) = changes.reference {
         let reference = reference(song)?;
         lines.push(format!(
@@ -450,6 +467,13 @@ pub fn change_all(bundle: &Path, changes: &Changes) -> Result<String> {
     doc.save(&dir)?;
     lines.push(format!("Saved {}", dir.join(super::FILE).display()));
     Ok(lines.join("\n"))
+}
+
+/// A new story in `doc`. Its sound is turned on, because the music's drop is one of the
+/// break's devices.
+fn tell_story(doc: &mut Doc, story: super::story::Story) {
+    doc.story = Some(story);
+    doc.settings.sound.on = true;
 }
 
 /// Where the pointer was at `t` (video clock).
@@ -959,6 +983,39 @@ fn run(
                 continue;
             }
         };
+        if op == Op::MakeStory {
+            // Reading how the screen moves takes a few seconds the first time; the window stays
+            // live meanwhile.
+            let (session, pipe, renders) = (
+                Arc::clone(&session),
+                Arc::clone(&pipe),
+                Arc::clone(&renders),
+            );
+            let snapshot = {
+                let Ok(s) = session.lock() else { break };
+                (
+                    s.source.video.clone(),
+                    s.source.probe.duration_ms,
+                    s.bundle.clone(),
+                    s.doc.trim,
+                )
+            };
+            std::thread::spawn(move || {
+                let (video, duration, bundle, trim) = snapshot;
+                let story = super::story::create(&video, duration, &bundle, trim);
+                crate::capture::scrawl_log(format!("Studio {}", story.summary(duration)));
+                {
+                    let Ok(mut s) = session.lock() else { return };
+                    let mut doc = s.doc.clone();
+                    tell_story(&mut doc, story);
+                    let changed = s.replace_doc(doc);
+                    answer(&mut s, &pipe, changed, None);
+                    send(&pipe, &json!({"storyTask": {"done": true}}));
+                }
+                render_sound(&session, &pipe, &renders);
+            });
+            continue;
+        }
         if op == Op::Export {
             let Ok(session) = session.lock() else {
                 break;

@@ -38,6 +38,45 @@ struct ExportPlan: Decodable {
   var frame: Frame?
   /// Studio's 3D surroundings (helper/Environment.swift); the picture is then its screen.
   var environment: Environment?
+  /// Studio's story: the output runs on its clock, showing the video's pieces in order.
+  var story: Story?
+
+  struct Story: Decodable {
+    /// `[from, to, length]`: video `from..to` played over `length` ms (held when `from == to`).
+    var cut: [[Double]]
+    var lengthMs: Double
+    /// The audio is the recording's: only the pieces played in real time sound.
+    var audioCut: Bool
+
+    /// The video time shown at story time `t`.
+    func video(at t: Double) -> Double {
+      var at = 0.0
+      for row in cut where row.count == 3 {
+        if t < at + row[2] {
+          let f = min(1, max(0, (t - at) / max(1, row[2])))
+          return row[0] + f * (row[1] - row[0])
+        }
+        at += row[2]
+      }
+      return cut.last.map { $0[1] } ?? t
+    }
+
+    /// The pieces played in real time: `(from, to, at)`, at in story time.
+    var voiced: [(Double, Double, Double)] {
+      var at = 0.0
+      var out: [(Double, Double, Double)] = []
+      for row in cut where row.count == 3 {
+        if row[1] > row[0], abs(row[2] - (row[1] - row[0])) <= 1 { out.append((row[0], row[1], at)) }
+        at += row[2]
+      }
+      return out
+    }
+
+    /// The part of the video it shows.
+    var range: (Double, Double) {
+      (cut.map { $0[0] }.min() ?? 0, cut.map { $0[1] }.max() ?? 0)
+    }
+  }
 
   /// Studio's drawn pointer: rows `[t, x, y, shape, alpha, scale]`.
   struct Pointer: Decodable {
@@ -211,8 +250,12 @@ final class PlanRenderer: @unchecked Sendable {
     }
   }
 
-  var startMs: Double { Double(plan.startMs ?? 0) }
-  var endMs: Double { Double(plan.endMs ?? plan.durationMs) }
+  /// The output's clock: the story's, or the kept part of the video.
+  var startMs: Double { plan.story == nil ? Double(plan.startMs ?? 0) : 0 }
+  var endMs: Double { plan.story?.lengthMs ?? Double(plan.endMs ?? plan.durationMs) }
+
+  /// The video time shown at output time `t` (the same without a story).
+  func videoMs(_ t: Double) -> Double { plan.story?.video(at: t) ?? t }
 
   func cameraRect(at ms: Double) -> [Double] {
     guard let keys = plan.camera, !keys.isEmpty else { return plan.crop }
@@ -321,10 +364,12 @@ final class PlanRenderer: @unchecked Sendable {
   }
 
   /// One finished frame as a Core Image image: the preview, and the export with an environment.
-  func frame(source: CIImage, ms: Double) -> CIImage {
+  /// `ms` is the video's time (the picture, ink, pointer); `scene` the output's (the 3D camera),
+  /// which differ in a story.
+  func frame(source: CIImage, ms: Double, scene: Double? = nil) -> CIImage {
     let flat = flatFrame(source: source, ms: ms)
     guard plan.environment != nil else { return flat }
-    if let environment, let image = environment.render(picture: flat, ms: ms) { return image }
+    if let environment, let image = environment.render(picture: flat, ms: scene ?? ms) { return image }
     // No GPU: the picture, filling the frame.
     return flat.transformed(by: CGAffineTransform(scaleX: width / max(1, inset.width), y: height / max(1, inset.height)))
   }
@@ -597,47 +642,46 @@ final class ExportFrames: @unchecked Sendable {
   /// Appends frames while the encoder wants them. Returns when finished or the input is full.
   func pump(done: () -> Void) {
     while writerInput.isReadyForMoreMediaData {
-      if tick >= total {
+      // Each frame's Core Image and Metal objects go as soon as it is written. A 4K scene makes
+      // two 66 MB textures a frame and the encoder can ask for hundreds of frames before this
+      // returns, so without a pool of its own the helper ran out of memory and was killed.
+      let more = autoreleasepool { appendFrame() }
+      if !more {
         writerInput.markAsFinished()
         done()
         return
       }
-      let ms = renderer.startMs + Double(tick) * 1000 / Double(plan.fps)
-      while let next = pending, next.1 <= ms + 0.5 {
-        current = next.0
-        advance()
-      }
-      if current == nil, let next = pending { current = next.0 }
-      guard let source = current, let pool = adaptor.pixelBufferPool else {
-        writerInput.markAsFinished()
-        done()
-        return
-      }
-      var target: CVPixelBuffer?
-      CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target)
-      guard let out = target else {
-        writerInput.markAsFinished()
-        done()
-        return
-      }
-      render(source: source, into: out, ms: ms)
-      let time = CMTime(value: CMTimeValue(tick), timescale: CMTimeScale(plan.fps))
-      if !adaptor.append(out, withPresentationTime: time) {
-        writerInput.markAsFinished()
-        done()
-        return
-      }
-      tick += 1
-      if tick % 120 == 0 { emit(["progress": Double(tick) / Double(total)]) }
     }
   }
 
-  private func render(source: CVPixelBuffer, into out: CVPixelBuffer, ms: Double) {
+  /// Renders and appends the next frame; false when there is none (or it failed).
+  private func appendFrame() -> Bool {
+    if tick >= total { return false }
+    let scene = renderer.startMs + Double(tick) * 1000 / Double(plan.fps)
+    let ms = renderer.videoMs(scene)
+    while let next = pending, next.1 <= ms + 0.5 {
+      current = next.0
+      advance()
+    }
+    if current == nil, let next = pending { current = next.0 }
+    guard let source = current, let pool = adaptor.pixelBufferPool else { return false }
+    var target: CVPixelBuffer?
+    CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target)
+    guard let out = target else { return false }
+    render(source: source, into: out, ms: ms, scene: scene)
+    let time = CMTime(value: CMTimeValue(tick), timescale: CMTimeScale(plan.fps))
+    if !adaptor.append(out, withPresentationTime: time) { return false }
+    tick += 1
+    if tick % 120 == 0 { emit(["progress": Double(tick) / Double(total)]) }
+    return true
+  }
+
+  private func render(source: CVPixelBuffer, into out: CVPixelBuffer, ms: Double, scene: Double) {
     let sw = Double(CVPixelBufferGetWidth(source)), sh = Double(CVPixelBufferGetHeight(source))
     let (ow, oh) = (Double(plan.width), Double(plan.height))
     let environment = renderer.plan.environment != nil
     let image = environment
-      ? renderer.frame(source: CIImage(cvPixelBuffer: source), ms: ms)
+      ? renderer.frame(source: CIImage(cvPixelBuffer: source), ms: ms, scene: scene)
       : renderer.picture(CIImage(cvPixelBuffer: source), sourceW: sw, sourceH: sh, ms: ms)
     ci.render(image, to: out, bounds: CGRect(x: 0, y: 0, width: ow, height: oh), colorSpace: space709)
     CVBufferSetAttachment(out, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
@@ -663,16 +707,18 @@ final class ExportFrames: @unchecked Sendable {
 enum Exporter {
   static func cm(_ ms: Int) -> CMTime { CMTime(value: CMTimeValue(ms), timescale: 1000) }
 
-  /// `still PLAN.json --at MS --out FILE.png`: the finished frame at `ms` (video clock).
-  static func still(plan url: URL, ms: Double, out: URL) async throws {
+  /// `still PLAN.json --at MS --out FILE.png`: the finished frame at `ms` (video clock, or the
+  /// story's with a story).
+  static func still(plan url: URL, ms scene: Double, out: URL) async throws {
     let plan = try JSONDecoder().decode(ExportPlan.self, from: Data(contentsOf: url))
     let asset = AVURLAsset(url: URL(filePath: plan.video))
     let generator = AVAssetImageGenerator(asset: asset)
     generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 10)
     generator.requestedTimeToleranceAfter = .zero
-    let (cg, _) = try await generator.image(at: CMTime(seconds: ms / 1000, preferredTimescale: 600))
     let renderer = PlanRenderer(plan: plan)
-    let image = renderer.frame(source: CIImage(cgImage: cg), ms: ms)
+    let ms = renderer.videoMs(scene)
+    let (cg, _) = try await generator.image(at: CMTime(seconds: ms / 1000, preferredTimescale: 600))
+    let image = renderer.frame(source: CIImage(cgImage: cg), ms: ms, scene: scene)
       .cropped(to: CGRect(x: 0, y: 0, width: renderer.width, height: renderer.height))
     let ci = CIContext(options: [.cacheIntermediates: false])
     let space = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -690,7 +736,12 @@ enum Exporter {
     guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else { throw HelperError("The recording has no video") }
 
     let reader = try AVAssetReader(asset: asset)
-    if let start = plan.startMs, let end = plan.endMs, start > 0 || end < plan.durationMs {
+    if let story = plan.story {
+      // Only the part the story shows (it is read straight through: a cut is skipped, a sped
+      // piece shows every few frames).
+      let (from, to) = story.range
+      reader.timeRange = CMTimeRange(start: cm(max(0, Int(from) - 2000)), end: cm(min(plan.durationMs, Int(to) + 100)))
+    } else if let start = plan.startMs, let end = plan.endMs, start > 0 || end < plan.durationMs {
       // From a little before the start, so the first frame shown is the one on screen then.
       reader.timeRange = CMTimeRange(start: cm(max(0, start - 2000)), end: cm(end))
     }
@@ -745,7 +796,24 @@ enum Exporter {
         let channels = sourceChannels >= 2 ? 2 : 1
         let composition = AVMutableComposition()
         if let slot = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-          try slot.insertTimeRange(CMTimeRange(start: cm(plan.audioStartMs), duration: cm(plan.audioLengthMs)), of: track, at: .zero)
+          if let story = plan.story, story.audioCut {
+            // The recording's sound under a story: each piece played in real time, at its place;
+            // silence under the rest.
+            for (from, to, at) in story.voiced {
+              let end = min(to, Double(plan.audioLengthMs))
+              guard end > from else { continue }
+              let range = CMTimeRange(start: cm(plan.audioStartMs + Int(from)), duration: cm(Int(end - from)))
+              let gap = cm(Int(at)) - slot.timeRange.end
+              if gap > .zero { slot.insertEmptyTimeRange(CMTimeRange(start: slot.timeRange.end, duration: gap)) }
+              try slot.insertTimeRange(range, of: track, at: cm(Int(at)))
+            }
+            let length = cm(Int(story.lengthMs))
+            if slot.timeRange.end < length {
+              slot.insertEmptyTimeRange(CMTimeRange(start: slot.timeRange.end, duration: length - slot.timeRange.end))
+            }
+          } else {
+            try slot.insertTimeRange(CMTimeRange(start: cm(plan.audioStartMs), duration: cm(plan.audioLengthMs)), of: track, at: .zero)
+          }
           let reader = try AVAssetReader(asset: composition)
           let output = AVAssetReaderAudioMixOutput(audioTracks: composition.tracks(withMediaType: .audio), audioSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -817,7 +885,7 @@ enum Exporter {
     guard writer.status == .completed else { throw HelperError(writer.error?.localizedDescription ?? "Writing the movie failed") }
 
     let written = try await AVURLAsset(url: outURL).load(.duration).seconds
-    let expected = Double((plan.endMs ?? plan.durationMs) - (plan.startMs ?? 0)) / 1000
+    let expected = plan.story.map { $0.lengthMs / 1000 } ?? Double((plan.endMs ?? plan.durationMs) - (plan.startMs ?? 0)) / 1000
     guard abs(written - expected) < 0.25 else {
       try? FileManager.default.removeItem(at: outURL)
       throw HelperError(String(format: "The export is %.2f s long, the recording %.2f s", written, expected))

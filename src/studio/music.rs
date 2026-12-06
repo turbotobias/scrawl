@@ -405,6 +405,9 @@ pub struct VoicePlan {
     pub gain: f32,
     /// The scale auto-tune corrects to, pitch classes.
     pub scale: Vec<u8>,
+    /// With a story: `[from, to, at]`, each real-time piece of the voice and where it goes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Vec<[u64; 3]>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1239,6 +1242,11 @@ pub struct Input<'a> {
     pub clips: &'a [SoundClip],
     /// The recording's voice: file, where video 0 is in it, how long.
     pub voice: Option<(PathBuf, u64, u64)>,
+    /// With a story, the voice's pieces played in real time: `[from, to]` on the video clock,
+    /// laid at story time `at` (`story::Story::voiced`); the times above are then story time.
+    pub voice_cut: Option<Vec<[u64; 3]>>,
+    /// The story's break (story time): the music's biggest moment lands there.
+    pub accent: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1326,6 +1334,7 @@ pub fn compose(input: &Input) -> SoundPlan {
                 .filter(|e| e.1 == Event::Drag)
                 .map(|e| (e.0 as f64, 0.5)),
         )
+        .chain(input.accent.map(|t| (t as f64, 1.0)))
         .filter(|(t, _)| *t >= start && *t < end)
         .collect();
     moments.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2394,6 +2403,7 @@ pub fn compose(input: &Input) -> SoundPlan {
             pitch: if sound.on { v.pitch } else { 0.0 },
             gain: if sound.on { sound.mix.voice } else { 1.0 },
             scale: scale(mode).iter().map(|s| (s + key) % 12).collect(),
+            cut: input.voice_cut.clone(),
         }
     });
 
@@ -2491,6 +2501,8 @@ mod tests {
             reference: None,
             clips: &[],
             voice: None,
+            voice_cut: None,
+            accent: None,
         }
     }
 

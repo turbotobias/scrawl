@@ -638,7 +638,7 @@ struct StudioSoundLane: View {
   @State private var drag: (index: Int, at: Double, length: Double)?
 
   var body: some View {
-    let x = { (t: Double) -> CGFloat in CGFloat(t / model.duration) * width }
+    let x = { (t: Double) -> CGFloat in CGFloat(t / model.span) * width }
     ZStack(alignment: .topLeading) {
       RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08))
       Canvas { ctx, size in
@@ -695,7 +695,7 @@ struct StudioSoundLane: View {
     let dragged = drag.flatMap { $0.index == index ? $0 : nil }
     let at = dragged?.at ?? (clip["atMs"]?.number ?? 0)
     let length = dragged?.length ?? (clip["lengthMs"]?.number ?? 0)
-    let left = x(at), right = x(min(model.duration, at + length))
+    let left = x(at), right = x(min(model.span, at + length))
     let selected = model.selectedClip == index
     return RoundedRectangle(cornerRadius: 4)
       .fill(Color.orange.opacity(0.85))
@@ -710,12 +710,12 @@ struct StudioSoundLane: View {
       .gesture(
         DragGesture(minimumDistance: 2)
           .onChanged { value in
-            let dt = Double(value.translation.width / max(1, width)) * model.duration
+            let dt = Double(value.translation.width / max(1, width)) * model.span
             let start = clip["atMs"]?.number ?? 0, full = clip["lengthMs"]?.number ?? 0
             if value.startLocation.x > max(6, right - left) - 7 {
-              drag = (index, start, max(50, min(model.duration - start, full + dt)))
+              drag = (index, start, max(50, min(model.span - start, full + dt)))
             } else {
-              drag = (index, min(model.duration - 100, max(0, start + dt)), full)
+              drag = (index, min(model.span - 100, max(0, start + dt)), full)
             }
             model.selectedClip = index
             model.selected = nil

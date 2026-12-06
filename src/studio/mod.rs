@@ -23,6 +23,7 @@ pub mod environment;
 pub mod music;
 pub mod record;
 pub mod sound;
+pub mod story;
 
 use std::path::{Path, PathBuf};
 
@@ -258,6 +259,9 @@ pub struct Doc {
     /// A song the music is made like.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference: Option<music::Reference>,
+    /// The story cut from the recording (Create story); the video plays it in place of the trim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub story: Option<story::Story>,
 }
 
 /// A zoom as the timeline shows it.
@@ -354,6 +358,10 @@ pub enum Op {
     RemoveSound {
         index: usize,
     },
+    /// A story cut from everything recorded (made on its own thread: it reads the video).
+    MakeStory,
+    /// Back to the whole recording.
+    ClearStory,
     ResetAll,
     Undo,
     Redo,
@@ -433,7 +441,9 @@ impl Doc {
             | Op::DeleteSoundPreset { .. }
             | Op::DescribeSound { .. }
             | Op::Reference { .. }
-            | Op::MatchReference => return false,
+            | Op::MatchReference
+            | Op::MakeStory => return false,
+            Op::ClearStory => self.story = None,
             Op::AddSound {
                 ref path,
                 t,
