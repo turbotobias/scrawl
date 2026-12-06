@@ -237,7 +237,7 @@ fn guide(preset: &Preset) -> String {
 
 /// What score.json holds, for the director.
 const SCORE_FORM: &str = r#"score.json is what renders. Times are milliseconds of the film.
-- idea (string), form ("demo" | "reveal" | "words" | "sting" | "loop"), shape ("buildAndRelease" | "calmAndShock" | "staircase" | "loop"), frame and look: keep frame and look as the brief has them.
+- idea (string), form ("demo" | "reveal" | "words" | "sting" | "loop" | "compare"), shape ("buildAndRelease" | "calmAndShock" | "staircase" | "loop" | "sideBySide"), frame and look: keep frame and look as the brief has them.
 - tempo (beats per minute) and gridOriginMs: the beat grid. A beat lasts 60000 / tempo ms; cut on beats.
 - shots: the pictures, end to end in time order, each { "atMs", "lengthMs", "punch": bool, "shot": … } where shot is one of
   { "kind": "card", "text": "…", "set": "title" | "line" | "break" | "ask" | "name" }   words on the look's colours ("break" is larger with the colours turned over)
@@ -245,6 +245,7 @@ const SCORE_FORM: &str = r#"score.json is what renders. Times are milliseconds o
   { "kind": "clip", "material": N, "fromMs", "toMs" }   part of clip N over the shot's length: sped through, its last frame held, or a still when fromMs == toMs
   { "kind": "picture", "material": N, "fill": bool, "title": "…" (optional), "frameOf": ms (optional) }   picture N framed on the look with a slow push, or capture N's frame at that story time with frameOf; fill fills the frame; title sets words over it
   { "kind": "empty" }   the look's colours alone: a wait
+  { "kind": "side", "before": { "material": N, "fromMs", "toMs" }, "now": { "material": M, "fromMs", "toMs" } }   a before and now: the two beside each other (side by side, or one above the other when that shows them larger), labelled with brief.json's labels (default Before, Now), each played on its own clock like a clip (a picture side has no times). Materials with "role": "before" / "now" in read.json are the pair.
   "punch": the picture arrives large and settles. Keep it for the break.
 - captions: [ { "atMs", "lengthMs", "text" } ] over the pictures, at the bottom.
 - rows: the score's table, one row per beat: { "job", "atMs", "lengthMs", "picture", "edit", "sound", "words", "why" }; job is one of hook, orient, line, step, build, wait, break, reveal, landing, recap, ask, signOff, loopPoint. score.md is drawn from them: say in "why" how each length was computed.

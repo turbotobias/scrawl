@@ -112,6 +112,7 @@ scrawl film open [files]          # hand them to the app (opens behind the windo
 ```
 
 - `new` prints the film's folder; pass it to the others. Captures are read in place, never changed.
+- `--before A --now B` (or files named `…before…`, `…after…`, `…now…`) makes a before and now: the two beside each other from the first frame, in step, held on the proof, silent; `--labels "ก่อน,ตอนนี้"` sets the labels in the film's language. For change log films, follow the changelog-film skill.
 - `--preset NAME` has Claude Code direct it by that guide (`scrawl film presets`; `scrawl film preset add NAME PATH` adds a file or folder by reference). The words can then be a loose brief. The director's notes are `director.md`. To change a score yourself instead, edit `score.json` and run `scrawl film make <film> --score <film>/score.json`: it checks the score and says what is wrong.
 - The words: the first sentence is the idea; later lines go on screen; a line that asks closes it; a
   short last line signs off. `music: …` and `look: …` lines set the sound and the world and are not

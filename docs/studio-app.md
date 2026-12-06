@@ -62,6 +62,24 @@ energy. Then it applies the video template (`~/.claude/skills/video-template`):
 What it cannot judge is in `score.md` under "Yours to do": watch it at normal speed and mark each
 beat. Change the words or the length and press Make again.
 
+## Before and now
+
+For a change log: give the film the same screen before a change and after it, and Studio makes a
+before and now. Use `--before` and `--now`, files named with `before`, `after` or `now`, or **Use as
+the Before / Now** on a thing on the desk.
+
+- **From the first frame**, with no card in front: side by side, or one above the other when that
+  shows them larger, so a tall phone screen goes across and a wide page goes down. Each sits in a
+  rounded window on the look, with its label above it, in your language (`--labels "ก่อน,ตอนนี้"`,
+  or the desk's Labels row).
+- **In step**: each plays in real time, and the shorter holds its last frame. Then both hold the
+  proof for 0.7 s, and it ends there. It is silent unless you give it a song, and with **Loop** the
+  end cuts back to the start.
+- **Words** go below the pair, never over what changed. One line stays up for the whole film; more
+  lines share the time.
+- A director (a preset) gets the pair as `side` shots in `score.json`. The **Changelog** preset
+  (`~/.claude/skills/changelog-film`) holds the rules for change log films.
+
 ## Presets
 
 A preset is a guide for making films, and with one chosen Claude Code directs the film by it. A

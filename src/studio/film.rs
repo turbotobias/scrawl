@@ -114,12 +114,40 @@ impl Kind {
     }
 }
 
+/// Which side of a before and now a material is: the same screen on the build before a change,
+/// or on the build with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Role {
+    Before,
+    Now,
+}
+
+impl Role {
+    /// From a file's name: the word `before` makes it the before; `after` or `now` the now
+    /// (`jobs-before.th.mp4`, `tell.now.mp4`, `After.png`).
+    pub fn of_name(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+        let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+        if words.contains(&"before") {
+            Some(Self::Before)
+        } else if words.iter().any(|w| *w == "after" || *w == "now") {
+            Some(Self::Now)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Material {
     /// Inside the film's folder (`materials/…`), or absolute for a recording Scrawl keeps.
     pub path: PathBuf,
     pub kind: Kind,
+    /// The before or the now of a before and now; none: footage like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -141,6 +169,9 @@ pub struct Brief {
     /// rewrite Studio's own score. None: Studio's rules alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    /// The two labels over a before and now, in the film's language; none: Before and Now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<[String; 2]>,
 }
 
 impl Default for Brief {
@@ -154,6 +185,7 @@ impl Default for Brief {
             materials: Vec::new(),
             created_ms: crate::now_epoch_ms(),
             preset: None,
+            labels: None,
         }
     }
 }
@@ -222,8 +254,14 @@ fn local_stamp(ms: u64) -> String {
 
 /// Adds things to the film at `dir`: a Scrawl capture is referenced where it is, anything else
 /// is copied into `materials/` (a clone on APFS, so it costs nothing) so the film keeps working
-/// when the original moves. Text files join the words. Returns what was added, or why not.
+/// when the original moves. Text files join the words. A name with `before`, `after` or `now`
+/// in it makes the thing that side of a before and now. Returns what was added, or why not.
 pub fn add(dir: &Path, paths: &[PathBuf]) -> Result<Vec<String>> {
+    add_as(dir, paths, None)
+}
+
+/// [`add`], with every footage given `role` whatever its name says.
+pub fn add_as(dir: &Path, paths: &[PathBuf], role: Option<Role>) -> Result<Vec<String>> {
     let mut brief = Brief::load(dir)?;
     let mut said = Vec::new();
     for path in paths {
@@ -234,11 +272,19 @@ pub fn add(dir: &Path, paths: &[PathBuf]) -> Result<Vec<String>> {
             ));
             continue;
         };
+        let footage = matches!(kind, Kind::Recording | Kind::Video | Kind::Picture);
+        let role = role.or_else(|| Role::of_name(path)).filter(|_| footage);
+        let side = match role {
+            Some(Role::Before) => " (the before)",
+            Some(Role::Now) => " (the now)",
+            None => "",
+        };
         if kind == Kind::Recording {
             let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            said.push(format!("Added a recording: {}", path_name(&path)));
-            if !brief.materials.iter().any(|m| m.path == path) {
-                brief.materials.push(Material { path, kind });
+            said.push(format!("Added a recording: {}{side}", path_name(&path)));
+            match brief.materials.iter_mut().find(|m| m.path == path) {
+                Some(m) => m.role = role.or(m.role),
+                None => brief.materials.push(Material { path, kind, role }),
             }
             continue;
         }
@@ -268,8 +314,9 @@ pub fn add(dir: &Path, paths: &[PathBuf]) -> Result<Vec<String>> {
         brief.materials.push(Material {
             path: relative,
             kind,
+            role,
         });
-        said.push(format!("Added a {}: {}", kind.noun(), path_name(&to)));
+        said.push(format!("Added a {}: {}{side}", kind.noun(), path_name(&to)));
     }
     brief.save(dir)?;
     Ok(said)
@@ -703,6 +750,8 @@ pub enum Form {
     Sting,
     /// The end leads back into the start.
     Loop,
+    /// A before and a now, beside each other from the first frame.
+    Compare,
 }
 
 impl Form {
@@ -713,6 +762,7 @@ impl Form {
             Self::Words => "words on screen",
             Self::Sting => "sting",
             Self::Loop => "loop",
+            Self::Compare => "before and now",
         }
     }
 
@@ -725,6 +775,9 @@ impl Form {
             Self::Words => "Hook, Line, Line, Wait, Break, Landing, Sign-off",
             Self::Sting => "Line, Break, Sign-off",
             Self::Loop => "Line, Build, Loop point",
+            Self::Compare => {
+                "Before | Now from the first frame, played in step; Landing (the proof, held)"
+            }
         }
     }
 
@@ -734,6 +787,7 @@ impl Form {
             Self::Demo | Self::Reveal | Self::Words => Shape::BuildAndRelease,
             Self::Sting => Shape::CalmAndShock,
             Self::Loop => Shape::Loop,
+            Self::Compare => Shape::SideBySide,
         }
     }
 
@@ -744,7 +798,7 @@ impl Form {
             Self::Reveal => Style::Cinematic,
             Self::Words => Style::House,
             Self::Sting => Style::Upbeat,
-            Self::Loop => Style::Lofi,
+            Self::Loop | Self::Compare => Style::Lofi,
         }
     }
 
@@ -756,6 +810,7 @@ impl Form {
             Self::Words => 120.0,
             Self::Sting => 128.0,
             Self::Loop => 90.0,
+            Self::Compare => 100.0,
         }
     }
 }
@@ -767,6 +822,8 @@ pub enum Shape {
     CalmAndShock,
     Staircase,
     Loop,
+    /// Two pictures at once: the side that stays as it was is the steady line the other breaks.
+    SideBySide,
 }
 
 impl Shape {
@@ -776,6 +833,7 @@ impl Shape {
             Self::CalmAndShock => "Calm and shock",
             Self::Staircase => "Staircase",
             Self::Loop => "Loop",
+            Self::SideBySide => "Side by side",
         }
     }
 }
@@ -921,6 +979,23 @@ pub enum Shot {
     },
     /// The look's colours, empty: the wait before the break.
     Empty,
+    /// A before and a now beside each other (side by side, or one above the other when that
+    /// shows them larger), each labelled, each played on its own clock like a clip.
+    Side { before: Half, now: Half },
+}
+
+/// One side of a before and now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Half {
+    pub material: usize,
+    /// Of a clip, or a recording's story, its own clock, over the shot's length: in real time
+    /// with its last frame held when shorter, sped through when longer, a still when equal. A
+    /// picture has none.
+    #[serde(default)]
+    pub from_ms: u64,
+    #[serde(default)]
+    pub to_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1129,6 +1204,9 @@ fn drop_ms(song: &SongRead) -> Option<f64> {
 
 /// Picks the form from what was given.
 fn form(brief: &Brief, read: &Read) -> Form {
+    if compare_pair(brief, read).is_some() {
+        return Form::Compare;
+    }
     if brief.loops {
         return Form::Loop;
     }
@@ -1195,12 +1273,15 @@ pub fn score(brief: &Brief, read: &Read) -> Score {
     let mut notes = Vec::new();
     let mut held_back = Vec::new();
     let mut lines: std::collections::VecDeque<String> = words.lines.iter().cloned().collect();
-    let closing = !matches!(form, Form::Loop);
+    let closing = !matches!(form, Form::Loop | Form::Compare);
     let mut break_ms = None;
 
     // The idea: the person's first sentence, else what the footage is of.
     let (idea, idea_given) = if words.idea.is_empty() {
         let guess = match read.footage.first() {
+            _ if form == Form::Compare => {
+                "What changed, seen beside what was there before.".to_string()
+            }
             Some(Footage::Recording(r)) => {
                 format!("{} at work, shown in the time it takes to watch.", r.title)
             }
@@ -1229,7 +1310,17 @@ pub fn score(brief: &Brief, read: &Read) -> Score {
         }),
         _ => None,
     });
-    if let Some(title) = words.title.as_ref().filter(|_| form != Form::Loop) {
+    // A before and now opens on itself: no wait before it starts, its title over it.
+    if form == Form::Compare
+        && let Some(title) = &words.title
+    {
+        lines.push_front(title.clone());
+    }
+    if let Some(title) = words
+        .title
+        .as_ref()
+        .filter(|_| !matches!(form, Form::Loop | Form::Compare))
+    {
         let want = title_ms(title);
         let why = format!(
             "{} words, read twice at 3 a second: {}",
@@ -1317,6 +1408,7 @@ pub fn score(brief: &Brief, read: &Read) -> Score {
             &mut held_back,
         ),
         Form::Words => text_only(&mut tl, &mut lines, &mut break_ms, &mut held_back),
+        Form::Compare => compare(brief, read, &mut tl, &mut lines, &mut held_back),
     }
 
     // Lines that found no place over the footage close the film as a recap, if any are left.
@@ -1424,6 +1516,10 @@ pub fn score(brief: &Brief, read: &Read) -> Score {
                 secs(break_ms.unwrap_or(0))
             ));
         }
+    } else if form == Form::Compare {
+        notes.push(
+            "Silent: a before and now plays where it is read, beside its words. Drop a song in to give it one.".into(),
+        );
     } else {
         held_back.push(format!(
             "The music's full weight: Studio's {} music builds to its drop at the break{}.",
@@ -1452,12 +1548,159 @@ pub fn score(brief: &Brief, read: &Read) -> Score {
         break_ms,
         length_ms,
         song_offset_ms,
-        style: read.song.is_none().then(|| form.style()),
+        style: (read.song.is_none() && form != Form::Compare).then(|| form.style()),
         held_back,
         notes,
         music_words: words.music.clone(),
         look_words: words.look.clone(),
     }
+}
+
+/// What was read of material `material`, when it is footage.
+fn footage_of(read: &Read, material: usize) -> Option<&Footage> {
+    read.footage.iter().find(|f| match f {
+        Footage::Recording(r) => r.material == material,
+        Footage::Video(v) => v.material == material,
+        Footage::Picture(p) => p.material == material,
+    })
+}
+
+/// The before and the now of a before and now: the last footage given each role.
+fn compare_pair(brief: &Brief, read: &Read) -> Option<(usize, usize)> {
+    let last = |role: Role| {
+        brief
+            .materials
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(i, m)| m.role == Some(role) && footage_of(read, *i).is_some())
+            .map(|(i, _)| i)
+    };
+    Some((last(Role::Before)?, last(Role::Now)?))
+}
+
+/// How long two pictures side by side stay: long enough to find each and see what differs,
+/// short of the 2.5 s where a hold with nothing new turns uncomfortable.
+const STILL_COMPARE_MS: u64 = 2_400;
+/// The proof held at the end of a before and now: a new picture takes half a second to a second
+/// to find its subject; the now's end state is one.
+const PROOF_MS: u64 = 700;
+
+/// A before and now: both from the first frame, each in real time, the shorter holding its last
+/// frame so they play in step, then both held a moment on the proof. No cards: nothing waits
+/// before it starts and nothing follows the proof; words go over it as captions.
+fn compare(
+    brief: &Brief,
+    read: &Read,
+    tl: &mut Timeline,
+    lines: &mut std::collections::VecDeque<String>,
+    held_back: &mut Vec<String>,
+) {
+    let Some((b, n)) = compare_pair(brief, read) else {
+        return;
+    };
+    // Silent, so there is no beat to cut on: cuts fall on the frame.
+    tl.grid = Grid {
+        beat_ms: 1_000.0 / 30.0,
+        origin_ms: 0.0,
+    };
+    let own = |m: usize| match footage_of(read, m) {
+        Some(Footage::Recording(r)) => Some(r.story.length_ms()),
+        Some(Footage::Video(v)) => Some(v.duration_ms),
+        _ => None,
+    };
+    let (before_ms, now_ms) = (own(b), own(n));
+    let (mut play, mut why) = match before_ms.max(now_ms) {
+        Some(ms) => (
+            ms,
+            format!("the longer side's own length, in real time: {}", secs(ms)),
+        ),
+        None => (
+            STILL_COMPARE_MS,
+            "two pictures: time to find each and see what differs, short of a hold that drags"
+                .to_string(),
+        ),
+    };
+    if let Some(target) = brief.length_s.map(|s| u64::from(s) * 1_000)
+        && target < play + PROOF_MS
+    {
+        play = target.saturating_sub(PROOF_MS).max(1_000);
+        why = format!("{why}, sped through to fit the {} asked", secs(target));
+    }
+    // One line is the change's benefit: it stays beside the proof to the end (from the first
+    // frame when it loops, so it never blinks at the seam). More lines share the play.
+    let single = (lines.len() == 1).then(|| lines.pop_front()).flatten();
+    let shown = if single.is_some() {
+        1
+    } else {
+        caption_over(tl, lines, 0, play, &[])
+    };
+    let half = |m: usize, ms: Option<u64>, at_end: bool| Half {
+        material: m,
+        from_ms: if at_end { ms.unwrap_or(0) } else { 0 },
+        to_ms: ms.unwrap_or(0),
+    };
+    let side = |at_end: bool| Shot::Side {
+        before: half(b, before_ms, at_end),
+        now: half(n, now_ms, at_end),
+    };
+    let label = brief
+        .labels
+        .clone()
+        .unwrap_or_else(|| ["Before".into(), "Now".into()]);
+    tl.push(Beat {
+        job: Job::Break,
+        want_ms: play,
+        why,
+        shot: side(false),
+        picture: format!(
+            "{} | {} from the first frame, each in real time",
+            label[0], label[1]
+        ),
+        edit: "no cut: the two play in step",
+        sound: "silent",
+        words: if let Some(line) = &single {
+            quote(line)
+        } else if shown > 0 {
+            tl.captions
+                .iter()
+                .map(|c| quote(&c.text))
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            String::new()
+        },
+        punch: false,
+    });
+    tl.push(Beat {
+        job: Job::Landing,
+        want_ms: PROOF_MS,
+        why:
+            "the now's last frame, the proof: a new picture takes half a second to a second to find"
+                .into(),
+        shot: side(true),
+        picture: "both held on their last frame".into(),
+        edit: if brief.loops {
+            "hold, then the cut back to the first frame"
+        } else {
+            "hold"
+        },
+        sound: "silent",
+        words: String::new(),
+        punch: false,
+    });
+    if let Some(text) = single {
+        let at_ms = if brief.loops { 0 } else { TAKE_IN_MS / 2 };
+        tl.captions.push(Caption {
+            at_ms,
+            length_ms: tl.at.saturating_sub(at_ms),
+            text,
+        });
+    }
+    held_back.push(format!(
+        "The change itself: {} stays as the viewer knows it, the steady line, while {} breaks it.",
+        label[0], label[1]
+    ));
 }
 
 /// A label this short can sit over the voice; a longer line waits for a quiet stretch.
@@ -2199,12 +2442,19 @@ pub fn score_md(score: &Score, brief: &Brief) -> String {
             secs(row.length_ms)
         ));
     }
-    md.push_str(&format!(
-        "\n**Total: {}** at {:.0} beats a minute (a beat is {:.2} s), every cut on the beat.\n\n",
-        secs(score.length_ms),
-        score.tempo,
-        60.0 / f64::from(score.tempo)
-    ));
+    if score.form == Form::Compare && score.style.is_none() && score.song_offset_ms.is_none() {
+        md.push_str(&format!(
+            "\n**Total: {}**, silent, every cut on the frame.\n\n",
+            secs(score.length_ms)
+        ));
+    } else {
+        md.push_str(&format!(
+            "\n**Total: {}** at {:.0} beats a minute (a beat is {:.2} s), every cut on the beat.\n\n",
+            secs(score.length_ms),
+            score.tempo,
+            60.0 / f64::from(score.tempo)
+        ));
+    }
     md.push_str("How each length was computed:\n\n");
     for (i, row) in score.rows.iter().enumerate() {
         md.push_str(&format!("{}. {}: {}\n", i + 1, row.job.name(), row.why));
@@ -2321,6 +2571,21 @@ pub struct PlanShot {
     pub set: Option<Type>,
     pub fill: bool,
     pub punch: bool,
+    /// A `side` shot's before and now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sides: Vec<PlanHalf>,
+}
+
+/// One side of a before and now, as the renderer takes it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PlanHalf {
+    pub file: PathBuf,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    /// A picture file, drawn over the film, not played.
+    pub picture: bool,
+    pub label: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2399,7 +2664,7 @@ pub fn read_summary(brief: &Brief, read: &Read) -> serde_json::Value {
         .materials
         .iter()
         .enumerate()
-        .map(|(index, m)| json!({ "index": index, "kind": m.kind, "path": m.path, "read": false }))
+        .map(|(index, m)| json!({ "index": index, "kind": m.kind, "role": m.role, "path": m.path, "read": false }))
         .collect();
     for footage in &read.footage {
         let (index, value) = match footage {
@@ -2460,6 +2725,7 @@ pub fn read_summary(brief: &Brief, read: &Read) -> serde_json::Value {
         "frame": brief.frame,
         "loops": brief.loops,
         "look": brief.look,
+        "labels": brief.labels,
         "materials": materials,
         "skipped": read.skipped,
     })
@@ -2472,13 +2738,7 @@ pub fn check_score(brief: &Brief, read: &Read, score: &mut Score) -> (Vec<String
     let mut warn = Vec::new();
     score.shots.sort_by_key(|p| p.at_ms);
     score.captions.sort_by_key(|c| c.at_ms);
-    let footage = |material: usize| {
-        read.footage.iter().find(|f| match f {
-            Footage::Recording(r) => r.material == material,
-            Footage::Video(v) => v.material == material,
-            Footage::Picture(p) => p.material == material,
-        })
-    };
+    let footage = |material: usize| footage_of(read, material);
     let mut end = 0u64;
     for (i, placed) in score.shots.iter().enumerate() {
         let n = i + 1;
@@ -2571,6 +2831,30 @@ pub fn check_score(brief: &Brief, read: &Read, score: &mut Score) -> (Vec<String
                 )),
             },
             Shot::Empty => {}
+            Shot::Side { before, now } => {
+                for (half, which) in [(before, "before"), (now, "now")] {
+                    let own = match footage(half.material) {
+                        Some(Footage::Video(v)) => Some(v.duration_ms),
+                        Some(Footage::Recording(r)) => Some(r.story.length_ms()),
+                        Some(Footage::Picture(_)) => None,
+                        None => {
+                            fatal.push(format!(
+                                "shot {n}'s {which} is material {}, which is not footage",
+                                half.material
+                            ));
+                            continue;
+                        }
+                    };
+                    if let Some(own) = own
+                        && (half.from_ms > half.to_ms || half.to_ms > own + 100)
+                    {
+                        fatal.push(format!(
+                            "shot {n}'s {which} plays {}..{} ms of {own} ms",
+                            half.from_ms, half.to_ms
+                        ));
+                    }
+                }
+            }
         }
     }
     // A recording shot lasts as long as its pieces: they are what is rendered.
@@ -2832,6 +3116,45 @@ fn prepare(
                 shot.audio = true;
                 shot.fill = false;
             }
+            Shot::Side { before, now } => {
+                shot.kind = "side".into();
+                let labels = brief
+                    .labels
+                    .clone()
+                    .unwrap_or_else(|| ["Before".into(), "Now".into()]);
+                for (half, label) in [(before, &labels[0]), (now, &labels[1])] {
+                    let m = &brief.materials[half.material];
+                    let file = if m.kind == Kind::Recording {
+                        // Its whole story, once, in a square: a half of the frame is near one.
+                        let mp4 = shots_dir.join(format!("side-{}.mp4", half.material));
+                        if !mp4.exists() {
+                            say(&format!(
+                                "Rendering {} in its Studio look",
+                                path_name(&m.path)
+                            ));
+                            recording_clip(
+                                &brief.resolve(dir, m),
+                                &recording_story(read, half.material)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                Frame::Square,
+                                &mp4,
+                                &score.look_words,
+                            )?;
+                        }
+                        mp4
+                    } else {
+                        brief.resolve(dir, m)
+                    };
+                    shot.sides.push(PlanHalf {
+                        file,
+                        from_ms: half.from_ms,
+                        to_ms: half.to_ms,
+                        picture: m.kind == Kind::Picture,
+                        label: label.clone(),
+                    });
+                }
+            }
         }
         shots.push(shot);
     }
@@ -2844,7 +3167,9 @@ fn prepare(
             fade_out_ms: 1_500,
         }),
         _ => {
-            say("Writing the music");
+            if score.style.is_some() {
+                say("Writing the music");
+            }
             studio_music(score, &speech).map(|file| PlanMusic {
                 file,
                 offset_ms: 0,
@@ -3245,6 +3570,113 @@ mod tests {
 
     fn score_with(brief: &Brief, read: &Read) -> Score {
         super::score(brief, read)
+    }
+
+    #[test]
+    fn a_name_says_which_side_of_a_before_and_now_it_is() {
+        let of = |name: &str| Role::of_name(Path::new(name));
+        assert_eq!(of("jobs-before.th.jpg"), Some(Role::Before));
+        assert_eq!(of("Before.png"), Some(Role::Before));
+        assert_eq!(of("tell.now.mp4"), Some(Role::Now));
+        assert_eq!(of("paused-after-en.mp4"), Some(Role::Now));
+        // A word that only holds one is not one.
+        assert_eq!(of("known-snowfall.mp4"), None);
+        assert_eq!(of("beforehand.mp4"), None);
+    }
+
+    fn clip(material: usize, ms: u64) -> Footage {
+        Footage::Video(VideoRead {
+            material,
+            name: format!("c{material}.mp4"),
+            duration_ms: ms,
+            motion: Vec::new(),
+        })
+    }
+
+    fn sides(roles: [Option<Role>; 2]) -> Brief {
+        let mut b = brief("Calmer buttons, everywhere");
+        b.materials = roles
+            .iter()
+            .enumerate()
+            .map(|(i, role)| Material {
+                path: format!("c{i}.mp4").into(),
+                kind: Kind::Video,
+                role: *role,
+            })
+            .collect();
+        b
+    }
+
+    #[test]
+    fn a_before_and_now_opens_on_itself_plays_in_step_and_ends_on_the_proof() {
+        let read = Read {
+            words: read_words("Calmer buttons, everywhere"),
+            footage: vec![clip(0, 2_500), clip(1, 3_034)],
+            ..Read::default()
+        };
+        let score = score(&sides([Some(Role::Before), Some(Role::Now)]), &read);
+        assert_eq!(score.form, Form::Compare);
+        // No wait before it starts: the two from the first frame, the longer's own length.
+        let first = &score.shots[0];
+        assert_eq!(first.at_ms, 0);
+        let Shot::Side { before, now } = first.shot else {
+            panic!("opens on {:?}", first.shot)
+        };
+        assert_eq!(
+            (before.material, before.from_ms, before.to_ms),
+            (0, 0, 2_500)
+        );
+        assert_eq!((now.material, now.to_ms), (1, 3_034));
+        assert!(first.length_ms.abs_diff(3_034) <= 34, "{}", first.length_ms);
+        // Then both held on their last frame, and nothing after: no cards, no music.
+        assert_eq!(score.shots.len(), 2);
+        let Shot::Side { before, now } = score.shots[1].shot else {
+            panic!()
+        };
+        assert_eq!((before.from_ms, now.from_ms), (2_500, 3_034));
+        assert!(
+            !score
+                .shots
+                .iter()
+                .any(|p| matches!(p.shot, Shot::Card { .. }))
+        );
+        assert_eq!(score.style, None);
+        // The title goes over it, where it is read in time.
+        assert_eq!(score.captions[0].text, "Calmer buttons, everywhere");
+        assert!(score.captions[0].at_ms + score.captions[0].length_ms <= score.length_ms);
+    }
+
+    #[test]
+    fn a_now_alone_is_not_a_before_and_now() {
+        let read = Read {
+            footage: vec![clip(0, 2_000), clip(1, 2_000)],
+            ..Read::default()
+        };
+        let score = score(&sides([None, Some(Role::Now)]), &read);
+        assert_ne!(score.form, Form::Compare);
+        assert!(
+            !score
+                .shots
+                .iter()
+                .any(|p| matches!(p.shot, Shot::Side { .. }))
+        );
+    }
+
+    #[test]
+    fn a_before_and_now_score_checks_its_sides() {
+        let read = Read {
+            footage: vec![clip(0, 2_000), clip(1, 2_000)],
+            ..Read::default()
+        };
+        let brief = sides([Some(Role::Before), Some(Role::Now)]);
+        let mut score = score(&brief, &read);
+        let (fatal, _) = check_score(&brief, &read, &mut score);
+        assert!(fatal.is_empty(), "{fatal:?}");
+        if let Shot::Side { now, .. } = &mut score.shots[0].shot {
+            now.to_ms = 9_000;
+        }
+        let (fatal, _) = check_score(&brief, &read, &mut score);
+        assert!(fatal.iter().any(|f| f.contains("now plays")), "{fatal:?}");
     }
 
     #[test]

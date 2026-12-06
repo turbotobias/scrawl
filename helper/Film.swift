@@ -4,7 +4,8 @@
 // Studio look, or part of a clip that was dropped in), pictures, cards of words and empty
 // beats, plus captions over them and the music. The clips go on one composition track, in
 // order; every other beat holds a plain frame of the look's colour, and Core Animation draws
-// the cards, pictures and captions over the video. The music is laid from its offset with its
+// the cards, pictures and captions over the video. A before and now (`side`) puts its two halves
+// beside each other: the before on the film's track, the now on a second one shown only then. The music is laid from its offset with its
 // dips under the voice and its fade, and the whole is exported to an .mp4. Progress is JSON
 // lines (`{"progress": 0.4}`), then `{"done": {...}}`.
 
@@ -38,8 +39,9 @@ struct FilmShot: Decodable {
   var set: String?
   var fill: Bool = false
   var punch: Bool = false
+  var sides: [FilmHalf] = []
 
-  enum CodingKeys: String, CodingKey { case atMs, lengthMs, kind, file, fromMs, toMs, audio, text, set, fill, punch }
+  enum CodingKeys: String, CodingKey { case atMs, lengthMs, kind, file, fromMs, toMs, audio, text, set, fill, punch, sides }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -54,7 +56,27 @@ struct FilmShot: Decodable {
     set = try c.decodeIfPresent(String.self, forKey: .set)
     fill = try c.decodeIfPresent(Bool.self, forKey: .fill) ?? false
     punch = try c.decodeIfPresent(Bool.self, forKey: .punch) ?? false
+    sides = try c.decodeIfPresent([FilmHalf].self, forKey: .sides) ?? []
   }
+}
+
+/// One side of a before and now: a clip played on its own clock, or a picture drawn over.
+struct FilmHalf: Decodable {
+  let file: String
+  let fromMs: Int
+  let toMs: Int
+  let picture: Bool
+  let label: String
+}
+
+/// A clip's video track, read once. It keeps its asset: a track whose asset is gone cannot be
+/// inserted.
+struct FilmSource {
+  let asset: AVURLAsset
+  let track: AVAssetTrack
+  let durationMs: Int
+  let natural: CGSize
+  let preferred: CGAffineTransform
 }
 
 struct FilmCaption: Decodable {
@@ -96,38 +118,138 @@ enum FilmRenderer {
     guard let video = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
       throw HelperError("No video track")
     }
-    let voice = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+    var voice = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
     let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: video)
+    // A before and now's second half: its own track, shown only while it is on.
+    var nowTrack: AVMutableCompositionTrack?
+    var nowLayer: AVMutableVideoCompositionLayerInstruction?
+    /// Where each side shot's halves went, by its place among the shots, for the overlay.
+    var sideRects: [Int: [CGRect]] = [:]
 
     /// Holds one frame of `track` (at `from`) over `ms` at `at`.
-    func hold(_ track: AVAssetTrack, from: CMTime, at: Int, ms: Int) throws {
+    func hold(_ track: AVAssetTrack, from: CMTime, at: Int, ms: Int, into: AVMutableCompositionTrack) throws {
       guard ms > 0 else { return }
       let one = CMTimeRange(start: from, duration: CMTime(value: 1, timescale: 30))
-      try video.insertTimeRange(one, of: track, at: cm(at))
-      video.scaleTimeRange(CMTimeRange(start: cm(at), duration: one.duration), toDuration: cm(ms))
+      try into.insertTimeRange(one, of: track, at: cm(at))
+      into.scaleTimeRange(CMTimeRange(start: cm(at), duration: one.duration), toDuration: cm(ms))
+    }
+
+    /// Lays `fromMs..<toMs` of a clip over `ms` at `at`: in real time with its last frame held
+    /// when shorter, sped through when longer, one frame held when there is nothing to play.
+    func source(_ file: String) async throws -> FilmSource? {
+      let asset = AVURLAsset(url: URL(filePath: file))
+      guard let track = try await asset.loadTracks(withMediaType: .video).first else { return nil }
+      // The picture's own end: the file can run a frame longer (its sound), and a range past
+      // the track's end cannot be inserted.
+      let range = try await track.load(.timeRange)
+      let fileMs = Int((try await asset.load(.duration).seconds * 1000).rounded(.down))
+      return FilmSource(
+        asset: asset,
+        track: track,
+        durationMs: min(fileMs, Int((range.end.seconds * 1000).rounded(.down))),
+        natural: try await track.load(.naturalSize),
+        preferred: try await track.load(.preferredTransform)
+      )
+    }
+    func lay(_ clip: FilmSource, fromMs: Int, toMs: Int, into: AVMutableCompositionTrack, at: Int, ms: Int) throws {
+      let from = min(max(0, fromMs), max(0, clip.durationMs - 34))
+      let available = max(0, min(toMs, clip.durationMs) - from)
+      if available < 34 {
+        try hold(clip.track, from: cm(from), at: at, ms: ms, into: into)
+      } else if available > ms + 40 {
+        try into.insertTimeRange(CMTimeRange(start: cm(from), duration: cm(available)), of: clip.track, at: cm(at))
+        into.scaleTimeRange(CMTimeRange(start: cm(at), duration: cm(available)), toDuration: cm(ms))
+      } else {
+        let played = min(available, ms)
+        try into.insertTimeRange(CMTimeRange(start: cm(from), duration: cm(played)), of: clip.track, at: cm(at))
+        if ms > played {
+          try hold(clip.track, from: cm(from + played - 34), at: at + played, ms: ms - played, into: into)
+        }
+      }
     }
 
     let shots = plan.shots.sorted { $0.atMs < $1.atMs }
-    for shot in shots {
+    for (index, shot) in shots.enumerated() {
       let at = shot.atMs
+      if shot.kind == "side", shot.sides.count == 2 {
+        var sources: [FilmSource?] = []
+        var sizes: [CGSize] = []
+        for half in shot.sides {
+          if half.picture {
+            sources.append(nil)
+            sizes.append(loadImage(half.file).map { CGSize(width: $0.width, height: $0.height) } ?? size)
+          } else if let clip = try await source(half.file) {
+            sources.append(clip)
+            let shown = CGRect(origin: .zero, size: clip.natural).applying(clip.preferred)
+            sizes.append(CGSize(width: abs(shown.width), height: abs(shown.height)))
+          } else {
+            sources.append(nil)
+            sizes.append(size)
+          }
+        }
+        let labelled = shot.sides.contains { !$0.label.isEmpty }
+        // Words over a before and now get a place of their own below the two, never over what
+        // changed; asked of every side shot, so a pair keeps one size from its start to its hold.
+        let worded = plan.captions.contains { caption in
+          shots.contains { $0.kind == "side" && caption.atMs < $0.atMs + $0.lengthMs && caption.atMs + caption.lengthMs > $0.atMs }
+        }
+        let short = min(size.width, size.height)
+        let rects = halves(
+          sizes[0], sizes[1], in: size,
+          band: labelled ? short * 0.075 : 0,
+          below: worded ? size.height * 0.07 + short * 0.115 : 0
+        )
+        sideRects[index] = rects
+        // The before on the film's own track; a picture there is drawn over a plain frame.
+        if let clip = sources[0] {
+          try lay(clip, fromMs: shot.sides[0].fromMs, toMs: shot.sides[0].toMs, into: video, at: at, ms: shot.lengthMs)
+          layer.setTransform(fit(natural: clip.natural, preferred: clip.preferred, in: rects[0]), at: cm(at))
+        } else {
+          try hold(baseTrack, from: baseFrame.start, at: at, ms: shot.lengthMs, into: video)
+          layer.setTransform(.identity, at: cm(at))
+        }
+        if let clip = sources[1] {
+          if nowTrack == nil, let track = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            let instruction = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
+            // Hidden until the first before and now (one value a time: two at once is invalid).
+            if at > 0 { instruction.setOpacity(0, at: .zero) }
+            nowTrack = track
+            nowLayer = instruction
+          }
+          if let nowTrack, let nowLayer {
+            try lay(clip, fromMs: shot.sides[1].fromMs, toMs: shot.sides[1].toMs, into: nowTrack, at: at, ms: shot.lengthMs)
+            nowLayer.setTransform(fit(natural: clip.natural, preferred: clip.preferred, in: rects[1]), at: cm(at))
+            nowLayer.setOpacity(1, at: cm(at))
+            // Off at its end, unless another before and now follows straight on (one value a time).
+            let next = index + 1 < shots.count ? shots[index + 1] : nil
+            if !(next?.kind == "side" && next.map { $0.atMs <= at + shot.lengthMs + 1 } == true) {
+              nowLayer.setOpacity(0, at: cm(at + shot.lengthMs))
+            }
+          }
+        }
+        continue
+      }
       guard shot.kind == "clip", let file = shot.file else {
-        try hold(baseTrack, from: baseFrame.start, at: at, ms: shot.lengthMs)
+        try hold(baseTrack, from: baseFrame.start, at: at, ms: shot.lengthMs, into: video)
         layer.setTransform(.identity, at: cm(at))
         continue
       }
       let asset = AVURLAsset(url: URL(filePath: file))
       guard let source = try await asset.loadTracks(withMediaType: .video).first else {
-        try hold(baseTrack, from: baseFrame.start, at: at, ms: shot.lengthMs)
+        try hold(baseTrack, from: baseFrame.start, at: at, ms: shot.lengthMs, into: video)
         layer.setTransform(.identity, at: cm(at))
         continue
       }
-      let duration = Int((try await asset.load(.duration).seconds * 1000).rounded(.down))
+      let duration = min(
+        Int((try await asset.load(.duration).seconds * 1000).rounded(.down)),
+        Int((try await source.load(.timeRange).end.seconds * 1000).rounded(.down))
+      )
       let natural = try await source.load(.naturalSize)
       let preferred = try await source.load(.preferredTransform)
       let from = min(max(0, shot.fromMs), max(0, duration - 34))
       let available = max(0, min(shot.toMs, duration) - from)
       if available < 34 {
-        try hold(source, from: cm(from), at: at, ms: shot.lengthMs)
+        try hold(source, from: cm(from), at: at, ms: shot.lengthMs, into: video)
       } else if available > shot.lengthMs + 40 {
         // Sped through, without its sound.
         try video.insertTimeRange(CMTimeRange(start: cm(from), duration: cm(available)), of: source, at: cm(at))
@@ -137,7 +259,7 @@ enum FilmRenderer {
         let played = min(available, shot.lengthMs)
         try video.insertTimeRange(CMTimeRange(start: cm(from), duration: cm(played)), of: source, at: cm(at))
         if shot.lengthMs > played {
-          try hold(source, from: cm(from + played - 34), at: at + played, ms: shot.lengthMs - played)
+          try hold(source, from: cm(from + played - 34), at: at + played, ms: shot.lengthMs - played, into: video)
         }
         if shot.audio, let voice, let sound = try await asset.loadTracks(withMediaType: .audio).first {
           try? voice.insertTimeRange(CMTimeRange(start: cm(from), duration: cm(played)), of: sound, at: cm(at))
@@ -156,10 +278,15 @@ enum FilmRenderer {
     // Anything the shots don't reach holds the look.
     let reached = shots.map { $0.atMs + $0.lengthMs }.max() ?? 0
     if reached < plan.lengthMs {
-      try hold(baseTrack, from: baseFrame.start, at: reached, ms: plan.lengthMs - reached)
+      try hold(baseTrack, from: baseFrame.start, at: reached, ms: plan.lengthMs - reached, into: video)
       layer.setTransform(.identity, at: cm(reached))
     }
     let total = cm(plan.lengthMs)
+    // A silent film (no clip's sound, no music) keeps no sound track: an empty one stops the export.
+    if let empty = voice, empty.segments.isEmpty {
+      composition.removeTrack(empty)
+      voice = nil
+    }
 
     // The music, laid from its offset, dipping under the voice and fading at the end.
     var mixes: [AVMutableAudioMixInputParameters] = []
@@ -185,12 +312,12 @@ enum FilmRenderer {
     let instruction = AVMutableVideoCompositionInstruction()
     instruction.timeRange = CMTimeRange(start: .zero, duration: total)
     instruction.backgroundColor = look.base
-    instruction.layerInstructions = [layer]
+    instruction.layerInstructions = [nowLayer, layer].compactMap { $0 }
     let videoComposition = AVMutableVideoComposition()
     videoComposition.renderSize = size
     videoComposition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, plan.fps)))
     videoComposition.instructions = [instruction]
-    videoComposition.animationTool = overlay(plan: plan, shots: shots, look: look, size: size)
+    videoComposition.animationTool = overlay(plan: plan, shots: shots, sides: sideRects, look: look, size: size)
 
     guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
       throw HelperError("Could not start the export")
@@ -216,7 +343,10 @@ enum FilmRenderer {
     }
     ticker.cancel()
     if export.status != .completed {
-      throw HelperError(export.error?.localizedDescription ?? "The film did not render")
+      // The cause sits under AVFoundation's own words ("The operation could not be completed").
+      let error = export.error as NSError?
+      let under = (error?.userInfo[NSUnderlyingErrorKey] as? NSError).map { " (\($0.domain) \($0.code))" } ?? ""
+      throw HelperError((error?.localizedDescription ?? "The film did not render") + under + (error.map { " [\($0.domain) \($0.code)]" } ?? ""))
     }
     let bytes = (try? FileManager.default.attributesOfItem(atPath: outURL.path)[.size] as? Int) ?? 0
     emit(["progress": 1.0])
@@ -265,6 +395,64 @@ enum FilmRenderer {
       .concatenating(CGAffineTransform(translationX: (size.width - w * s) / 2, y: (size.height - h * s) / 2))
   }
 
+  /// A clip fitted whole into `box` (top-down, as the composition counts).
+  static func fit(natural: CGSize, preferred: CGAffineTransform, in box: CGRect) -> CGAffineTransform {
+    let rect = CGRect(origin: .zero, size: natural).applying(preferred)
+    let w = abs(rect.width), h = abs(rect.height)
+    guard w > 0, h > 0 else { return .identity }
+    let s = min(box.width / w, box.height / h)
+    return preferred
+      .concatenating(CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+      .concatenating(CGAffineTransform(scaleX: s, y: s))
+      .concatenating(CGAffineTransform(translationX: box.midX - w * s / 2, y: box.midY - h * s / 2))
+  }
+
+  /// Where a before and now go (top-down): side by side, or one above the other when that shows
+  /// them larger (a tall screen goes across, a wide one down), each whole, the pair centred.
+  /// `band` is kept above each for its label and `below` under the pair for the captions, so
+  /// no words cover what changed.
+  static func halves(_ a: CGSize, _ b: CGSize, in size: CGSize, band: CGFloat, below: CGFloat) -> [CGRect] {
+    let short = min(size.width, size.height)
+    let pad = short * 0.045, gap = short * 0.03
+    let top = pad, height = size.height - pad - max(pad, below)
+    func fitted(_ s: CGSize, _ box: CGSize) -> CGSize {
+      let k = min(box.width / max(1, s.width), box.height / max(1, s.height))
+      return CGSize(width: s.width * k, height: s.height * k)
+    }
+    let across = CGSize(width: (size.width - 2 * pad - gap) / 2, height: height - band)
+    let down = CGSize(width: size.width - 2 * pad, height: (height - gap) / 2 - band)
+    let a1 = fitted(a, across), b1 = fitted(b, across), a2 = fitted(a, down), b2 = fitted(b, down)
+    if a1.width * a1.height + b1.width * b1.height >= a2.width * a2.height + b2.width * b2.height {
+      let x = (size.width - a1.width - gap - b1.width) / 2
+      let y = { (h: CGFloat) in top + (height - h - band) / 2 + band }
+      return [
+        CGRect(x: x, y: y(a1.height), width: a1.width, height: a1.height),
+        CGRect(x: x + a1.width + gap, y: y(b1.height), width: b1.width, height: b1.height),
+      ]
+    }
+    let y = top + (height - a2.height - gap - b2.height - 2 * band) / 2 + band
+    return [
+      CGRect(x: (size.width - a2.width) / 2, y: y, width: a2.width, height: a2.height),
+      CGRect(x: (size.width - b2.width) / 2, y: y + a2.height + gap + band, width: b2.width, height: b2.height),
+    ]
+  }
+
+  /// A side's label on a pill: the before dark and quiet, the now light, where the eye goes.
+  static func labelLayer(_ text: String, now: Bool, short: CGFloat) -> CALayer? {
+    let ink = now ? CGColor(gray: 0.08, alpha: 1) : CGColor(gray: 1, alpha: 1)
+    guard !text.isEmpty, let words = textImage(text, size: short * 0.034, weight: .semibold, color: ink, maxWidth: short) else { return nil }
+    let padX = short * 0.017, padY = short * 0.006
+    let pill = CALayer()
+    pill.frame = CGRect(x: 0, y: 0, width: CGFloat(words.width) + 2 * padX, height: CGFloat(words.height) + 2 * padY)
+    pill.backgroundColor = now ? CGColor(gray: 1, alpha: 0.95) : CGColor(gray: 0, alpha: 0.62)
+    pill.cornerRadius = pill.frame.height / 2
+    let label = CALayer()
+    label.frame = CGRect(x: padX, y: padY, width: CGFloat(words.width), height: CGFloat(words.height))
+    label.contents = words
+    pill.addSublayer(label)
+    return pill
+  }
+
   static func scaleAboutCenter(_ s: CGFloat, size: CGSize) -> CGAffineTransform {
     CGAffineTransform(translationX: -size.width / 2, y: -size.height / 2)
       .concatenating(CGAffineTransform(scaleX: s, y: s))
@@ -311,7 +499,7 @@ enum FilmRenderer {
 
   // MARK: - What Core Animation draws over the video
 
-  static func overlay(plan: FilmPlan, shots: [FilmShot], look: Look, size: CGSize) -> AVVideoCompositionCoreAnimationTool {
+  static func overlay(plan: FilmPlan, shots: [FilmShot], sides: [Int: [CGRect]], look: Look, size: CGSize) -> AVVideoCompositionCoreAnimationTool {
     let parent = CALayer()
     parent.frame = CGRect(origin: .zero, size: size)
     let videoLayer = CALayer()
@@ -320,7 +508,61 @@ enum FilmRenderer {
     let total = max(1, plan.lengthMs)
     let short = min(size.width, size.height)
 
-    for shot in shots where shot.kind != "clip" {
+    for (index, shot) in shots.enumerated() where shot.kind != "clip" {
+      if shot.kind == "side" {
+        // A run of before and nows of the same two is one layer: pills that blink at a cut
+        // between them would be read as a change.
+        let same = { (other: FilmShot) in other.kind == "side" && other.sides.map(\.file) == shot.sides.map(\.file) }
+        if index > 0, same(shots[index - 1]), shots[index - 1].atMs + shots[index - 1].lengthMs >= shot.atMs - 1 { continue }
+        guard let rects = sides[index], rects.count == 2 else { continue }
+        var to = shot.atMs + shot.lengthMs
+        var k = index + 1
+        while k < shots.count, same(shots[k]), shots[k].atMs <= to + 1 {
+          to = shots[k].atMs + shots[k].lengthMs
+          k += 1
+        }
+        let beat = CALayer()
+        beat.frame = parent.bounds
+        beat.opacity = 0
+        beat.add(visible(from: shot.atMs, to: to, total: total, fps: plan.fps), forKey: "visible")
+        parent.addSublayer(beat)
+        // Core Animation counts up from the bottom, the composition down from the top.
+        let flipped = rects.map { CGRect(x: $0.minX, y: size.height - $0.maxY, width: $0.width, height: $0.height) }
+        let radius = short * 0.024
+        // The look's colours around the two, with their corners rounded: a frame with two
+        // windows the video shows through.
+        let frame = CALayer()
+        frame.frame = beat.bounds
+        frame.contents = look.gradient(size)
+        let windows = CGMutablePath()
+        windows.addRect(beat.bounds)
+        for rect in flipped {
+          windows.addRoundedRect(in: rect, cornerWidth: radius, cornerHeight: radius)
+        }
+        let mask = CAShapeLayer()
+        mask.frame = beat.bounds
+        mask.path = windows
+        mask.fillRule = .evenOdd
+        frame.mask = mask
+        beat.addSublayer(frame)
+        for (n, half) in shot.sides.enumerated() {
+          let rect = flipped[n]
+          if half.picture, let image = loadImage(half.file) {
+            let picture = CALayer()
+            picture.frame = rect
+            picture.contents = image
+            picture.contentsGravity = .resizeAspect
+            picture.cornerRadius = radius
+            picture.masksToBounds = true
+            beat.addSublayer(picture)
+          }
+          if let pill = labelLayer(half.label, now: n == 1, short: short) {
+            pill.frame.origin = CGPoint(x: rect.midX - pill.frame.width / 2, y: rect.maxY + short * 0.014)
+            beat.addSublayer(pill)
+          }
+        }
+        continue
+      }
       let beat = CALayer()
       beat.frame = parent.bounds
       beat.opacity = 0

@@ -34,6 +34,10 @@ folder you add. Studio keeps a reference, so when the guide changes the next fil
 
 <img src="docs/fork/studio-desk.webp" width="380" alt="Scrawl Studio's desk: a brief in plain words, a capture, frame, length, look, the Preset set to Video template (Claude Code directs, following SKILL.md and 59 more files, read fresh at every Make) and the Make button">
 
+**Before and now.** Give it the screen before a change and after, and both play side by side from the first frame, labelled in your language.
+
+<a href="docs/fork/studio-compare.mp4"><img src="docs/fork/studio-compare.webp" width="100%" alt="A before and now Scrawl Studio made: a checkout form being filled in on the left, labelled Before, and a single Pay button tapped on the right, labelled Now, which shows Paid while the left is still typing; Pay in one tap below"></a>
+
 **Hear yourself.** The capsule shows your voice and words as you talk, whichever engine
 transcribes, so a dead mic is obvious.
 
@@ -948,7 +952,15 @@ scrawl film open latest                          # the desk, with the capture on
 scrawl film presets                              # the guides a film can be directed by
 scrawl film preset add "Our brand" ~/Documents/brand  # a file or folder, kept where it is
 scrawl film new latest --preset "Video template" --words "a 20 s launch clip; end on the price"
+scrawl film new --before was.mp4 --now now.mp4 --loop --frame square   # a before and now
+scrawl film new --before was.mp4 --now now.mp4 --labels "ก่อน,ตอนนี้"   # its labels in Thai
 ```
+
+**Before and now.** Give a film the same screen before a change and after it (`--before` and
+`--now`, or files named `…before…` and `…after…` or `…now…`) and it opens on both, beside each other:
+side by side, or one above the other when that shows them larger. Each plays in real time and the
+shorter holds its last frame, so they run in step, and both hold on the proof for 0.7 s. It is
+silent and loops cleanly, and the words go below the pair, never over what changed.
 
 ## Keeping captures small
 

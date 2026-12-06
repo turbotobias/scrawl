@@ -996,6 +996,22 @@
       "note": "The desk's Preset row; scrawl film presets | preset add NAME PATH | preset remove NAME; scrawl film new --preset NAME; scrawl film make FILM --score score.json renders an edited score. Needs Claude Code signed in; without it the film is Studio's own cut and says why.",
       "docs": ["README.md#scrawl-studio", "docs/studio-app.md"]
     },
+    {
+      "id": "studio-compare",
+      "group": "export",
+      "name": "Before and now",
+      "says": "Give a film the screen before a change and after it, and Scrawl Studio plays the two beside each other from the first frame, labelled in your language, in step, holding the proof at the end: a change log film with no wait and nothing after it, silent and looping, its words below the pair.",
+      "status": "main",
+      "platforms": [
+        "mac"
+      ],
+      "added": "2026-12-06",
+      "note": "scrawl film new --before A --now B [--labels \"Before,Now\"] [--loop] [--frame square]; files named …before… / …after… or …now… take their side by themselves; on the desk, a thing's menu › Use as the Before / Now, and a Labels row. Side by side or one above the other, whichever shows them larger.",
+      "docs": [
+        "README.md#scrawl-studio",
+        "docs/studio-app.md"
+      ]
+    },
 
     {
       "id": "mac-download",

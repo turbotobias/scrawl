@@ -199,11 +199,28 @@ enum FilmCommand {
         /// Studio's own score.
         #[arg(long)]
         preset: Option<String>,
+        /// The before of a before and now: the same screen on the build before the change. With
+        /// `--now`, the film plays them beside each other. A file named `…before…` is one too.
+        #[arg(long)]
+        before: Option<PathBuf>,
+        /// The now of a before and now (a file named `…after…` or `…now…` is one too).
+        #[arg(long)]
+        now: Option<PathBuf>,
+        /// The before and now's two labels in the film's language: "Before,Now" when not given
+        /// (e.g. "ก่อน,ตอนนี้").
+        #[arg(long)]
+        labels: Option<String>,
     },
     /// Add things to a film.
     Add {
         film: PathBuf,
         materials: Vec<PathBuf>,
+        /// Add this as the before of a before and now.
+        #[arg(long)]
+        before: Option<PathBuf>,
+        /// Add this as the now of a before and now.
+        #[arg(long)]
+        now: Option<PathBuf>,
     },
     /// Read the film's brief and write its score by Studio's rules: `score.md` (the idea, the
     /// shape, every beat with its computed length), `score.json` and `read.json`. Nothing is
@@ -1006,6 +1023,19 @@ fn film_command(command: FilmCommand) -> Result<()> {
             })
             .collect()
     };
+    // A before and a now, each that side whatever its name says.
+    let add_sides = |dir: &std::path::Path,
+                     before: Option<PathBuf>,
+                     now: Option<PathBuf>|
+     -> Result<Vec<String>> {
+        let mut said = Vec::new();
+        for (path, role) in [(before, film::Role::Before), (now, film::Role::Now)] {
+            if let Some(path) = path {
+                said.extend(film::add_as(dir, &resolve(vec![path]), Some(role))?);
+            }
+        }
+        Ok(said)
+    };
     let json_line = |value: serde_json::Value| {
         use std::io::Write;
         let mut out = std::io::stdout().lock();
@@ -1021,7 +1051,21 @@ fn film_command(command: FilmCommand) -> Result<()> {
             loops,
             look,
             preset,
+            before,
+            now,
+            labels,
         } => {
+            let labels = match labels {
+                Some(text) => {
+                    let parts: Vec<String> =
+                        text.split(',').map(|p| p.trim().to_string()).collect();
+                    let [a, b] = <[String; 2]>::try_from(parts).map_err(|_| {
+                        anyhow::anyhow!("--labels takes two, split by a comma: \"Before,Now\"")
+                    })?;
+                    Some([a, b])
+                }
+                None => None,
+            };
             let preset = match preset {
                 Some(name) => Some(
                     film_director::find(&name)
@@ -1055,10 +1099,14 @@ fn film_command(command: FilmCommand) -> Result<()> {
                 loops,
                 look,
                 preset,
+                labels,
                 ..film::Brief::default()
             };
             let dir = film::create(&film::films_dir(), &brief)?;
             for line in film::add(&dir, &resolve(materials))? {
+                eprintln!("{line}");
+            }
+            for line in add_sides(&dir, before, now)? {
                 eprintln!("{line}");
             }
             println!("{}", dir.display());
@@ -1067,8 +1115,13 @@ fn film_command(command: FilmCommand) -> Result<()> {
         FilmCommand::Add {
             film: dir,
             materials,
+            before,
+            now,
         } => {
             for line in film::add(&dir, &resolve(materials))? {
+                println!("{line}");
+            }
+            for line in add_sides(&dir, before, now)? {
                 println!("{line}");
             }
             Ok(())

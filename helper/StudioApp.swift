@@ -298,6 +298,8 @@ struct DeskBrief: Codable, Equatable {
   var createdMs: Int = 0
   /// The preset that directs the film; nil: Studio's own rules.
   var preset: String?
+  /// A before and now's two labels, in the film's language; nil: Before and Now.
+  var labels: [String]?
 }
 
 /// A preset from `scrawl film presets --json`: a guide kept where it lives, read at each Make.
@@ -321,6 +323,10 @@ struct DeskPreset: Decodable, Identifiable, Equatable {
 struct DeskMaterial: Codable, Equatable, Hashable {
   var path: String
   var kind: String
+  /// "before" or "now": its side of a before and now.
+  var role: String?
+
+  var footage: Bool { ["recording", "video", "picture"].contains(kind) }
 }
 
 struct DeskRecording: Decodable, Identifiable, Equatable {
@@ -610,6 +616,23 @@ final class DeskModel: ObservableObject {
 
   func remove(_ material: DeskMaterial) {
     brief.materials.removeAll { $0 == material }
+  }
+
+  /// Makes `material` the before or the now (nil: neither); one of each, so the side it takes
+  /// leaves whatever had it.
+  func setRole(_ material: DeskMaterial, _ role: String?) {
+    for i in brief.materials.indices {
+      if brief.materials[i] == material {
+        brief.materials[i].role = role
+      } else if role != nil, brief.materials[i].role == role {
+        brief.materials[i].role = nil
+      }
+    }
+  }
+
+  /// Whether the film is a before and now: one footage given each side.
+  var compares: Bool {
+    brief.materials.contains { $0.role == "before" } && brief.materials.contains { $0.role == "now" }
   }
 
   func chooseFiles() {
@@ -978,7 +1001,7 @@ struct DeskMaterials: View {
       if !model.brief.materials.isEmpty {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
           ForEach(model.brief.materials, id: \.self) { m in
-            DeskMaterialTile(material: m, title: model.recordings.first { $0.path == m.path }.map { $0.words.map { "“\($0)”" } ?? $0.title }, dir: model.dir, remove: { model.remove(m) }, edit: m.kind == "recording" ? { model.openEditor(m.path) } : nil)
+            DeskMaterialTile(material: m, title: model.recordings.first { $0.path == m.path }.map { $0.words.map { "“\($0)”" } ?? $0.title }, dir: model.dir, remove: { model.remove(m) }, edit: m.kind == "recording" ? { model.openEditor(m.path) } : nil, setRole: { model.setRole(m, $0) })
           }
         }
       }
@@ -1019,6 +1042,8 @@ struct DeskMaterialTile: View {
   let dir: URL?
   let remove: () -> Void
   let edit: (() -> Void)?
+  /// Makes it the before ("before"), the now ("now") or neither (nil).
+  var setRole: ((String?) -> Void)? = nil
   @State private var hovering = false
 
   private var path: String {
@@ -1039,6 +1064,17 @@ struct DeskMaterialTile: View {
     VStack(alignment: .leading, spacing: 4) {
       ZStack(alignment: .topTrailing) {
         DeskThumb(path: path, size: CGSize(width: 104, height: 64))
+          .overlay(alignment: .bottomLeading) {
+            // Its side of a before and now, drawn as the film draws it: the now light.
+            if let role = material.role {
+              Text(role == "now" ? "Now" : "Before")
+                .font(.system(size: 9, weight: .semibold))
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .foregroundStyle(role == "now" ? Color.black : Color.white)
+                .background(Capsule().fill(role == "now" ? Color.white : Color.black.opacity(0.65)))
+                .padding(4)
+            }
+          }
         if hovering {
           Button(action: remove) {
             Image(systemName: "xmark.circle.fill").font(.system(size: 15)).foregroundStyle(.white, .black.opacity(0.6))
@@ -1064,12 +1100,20 @@ struct DeskMaterialTile: View {
     .contextMenu {
       if let edit { Button("Open in Studio's Editor", action: edit) }
       Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: path)]) }
+      if let setRole, material.footage {
+        Divider()
+        Button("Use as the Before") { setRole("before") }.disabled(material.role == "before")
+        Button("Use as the Now") { setRole("now") }.disabled(material.role == "now")
+        if material.role != nil { Button("Neither Before nor Now") { setRole(nil) } }
+      }
       Divider()
       Button("Take Out of the Film", action: remove)
     }
     .accessibilityElement(children: .combine)
     .accessibilityAction(named: "Open in Studio's Editor") { edit?() }
     .accessibilityAction(named: "Take Out of the Film", remove)
+    .accessibilityAction(named: "Use as the Before") { setRole?("before") }
+    .accessibilityAction(named: "Use as the Now") { setRole?("now") }
   }
 }
 
@@ -1083,8 +1127,29 @@ struct DeskOptions: View {
     ("paper", [Color(red: 0.96, green: 0.95, blue: 0.92), Color(red: 0.86, green: 0.84, blue: 0.79)]),
   ]
 
+  /// One of a before and now's two labels, in the film's language.
+  private func label(_ n: Int) -> Binding<String> {
+    Binding(
+      get: { model.brief.labels?[safe: n] ?? ["Before", "Now"][n] },
+      set: { text in
+        var labels = model.brief.labels ?? ["Before", "Now"]
+        while labels.count < 2 { labels.append(["Before", "Now"][labels.count]) }
+        labels[n] = text
+        model.brief.labels = labels == ["Before", "Now"] ? nil : labels
+      }
+    )
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
+      if model.compares {
+        HStack(spacing: 12) {
+          Text("Labels").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
+          TextField("Before", text: label(0)).textFieldStyle(.roundedBorder).frame(width: 110)
+          TextField("Now", text: label(1)).textFieldStyle(.roundedBorder).frame(width: 110)
+          Text("in the film's language").font(.system(size: 11)).foregroundStyle(.tertiary)
+        }
+      }
       HStack(spacing: 12) {
         Text("Frame").font(.system(size: 12)).foregroundStyle(.secondary).frame(width: 52, alignment: .leading)
         Picker("", selection: $model.brief.frame) {
@@ -1371,4 +1436,8 @@ extension Color {
   /// Studio's own colour, the violet of its icon: the system accent can be graphite, and then the
   /// Make button looks switched off.
   static let studio = Color(red: 0.56, green: 0.42, blue: 0.98)
+}
+
+extension Array {
+  subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }
