@@ -3,15 +3,18 @@
 //! is always the one the catalogue names. Two processes fetching at once each write their own
 //! partial file; the rename is atomic, the last one wins with the same bytes.
 //!
-//! `curl` (in macOS, and in every CI image) does the transfer: no HTTP stack to carry. Mirrors,
-//! when given, are tried first and hold files by their hash (`<mirror>/<sha256>`), so they need
-//! no layout of their own; the source's URL is the last resort. A file its source offers only
+//! `curl` (in macOS, and in every CI image) does the transfer: no HTTP stack to carry. The
+//! source's own URL is tried first, with our User-Agent: Poly Haven's API terms (2.4) ask for it
+//! so they can count what an app fetches, and a mirror in front would hide that. Mirrors, when
+//! given, stand behind the source for when it fails; they hold files by their hash
+//! (`<mirror>/<sha256>`), so they need no layout of their own. A file its source offers only
 //! inside a zip (ambientCG) is taken out of it with `unzip` (also in both), the zip fetched once
-//! for all the files a call wants from it and thrown away after; a mirror holds the file itself.
+//! for all the files a call wants from it and thrown away after (one that failed isn't asked
+//! again in the same call); a mirror holds the file itself.
 //!
 //! A surface whose source gives its occlusion and roughness apart has them packed into one
-//! ARM picture beside them (feature `decode`), so every renderer reads every surface the same
-//! way: [`Fetcher::surface`] (feature `pack`).
+//! ARM picture beside them, so every renderer reads every surface the same way:
+//! [`Fetcher::surface`] (feature `pack`).
 
 use crate::catalogue::{Arm, File, PACKED_ARM, Surface};
 use sha2::{Digest, Sha256};
@@ -37,7 +40,7 @@ pub struct Fetcher {
     pub dir: PathBuf,
     /// The User-Agent: the software's name and version, as Poly Haven's terms ask.
     pub agent: String,
-    /// Base URLs holding files by hash, tried before the source.
+    /// Base URLs holding files by hash, tried only when the source fails.
     pub mirrors: Vec<String>,
 }
 
@@ -73,7 +76,7 @@ impl Fetcher {
         std::fs::create_dir_all(&folder)
             .map_err(|e| Error(format!("can't make {}: {e}", folder.display())))?;
         let mut paths = Vec::with_capacity(files.len());
-        let mut zips: Vec<(String, PathBuf)> = Vec::new();
+        let mut zips: Zips = Vec::new();
         for file in files {
             let path = self.path(id, file);
             if std::fs::metadata(&path).is_ok_and(|m| m.len() == file.bytes) {
@@ -83,15 +86,8 @@ impl Fetcher {
             progress(file);
             let part = folder.join(format!(".{}.{}.part", file.name, std::process::id()));
             let mut failures = Vec::new();
-            // The mirrors hold the file itself; the source may hold it in a zip.
-            let mut tries: Vec<(String, Option<&str>)> = self
-                .mirrors
-                .iter()
-                .map(|m| (format!("{}/{}", m.trim_end_matches('/'), file.sha256), None))
-                .collect();
-            tries.push((file.url.to_owned(), file.member));
             let mut done = false;
-            for (url, member) in tries {
+            for (url, member) in self.tries(file) {
                 let got = match member {
                     None => self.download(&url, &part),
                     Some(member) => self
@@ -125,23 +121,31 @@ impl Fetcher {
         Ok(paths)
     }
 
-    /// The zip at `url`, fetched into `folder` the first time this call wants it.
-    fn zip(
-        &self,
-        url: &str,
-        folder: &Path,
-        zips: &mut Vec<(String, PathBuf)>,
-    ) -> Result<PathBuf, Error> {
-        if let Some((_, path)) = zips.iter().find(|(u, _)| u == url) {
-            return Ok(path.clone());
+    /// Where to ask for `file`, in order: its source (which may hold it in a zip), then each
+    /// mirror (which holds the file itself, by its hash).
+    fn tries<'a>(&self, file: &'a File) -> Vec<(String, Option<&'a str>)> {
+        std::iter::once((file.url.to_owned(), file.member))
+            .chain(
+                self.mirrors
+                    .iter()
+                    .map(|m| (format!("{}/{}", m.trim_end_matches('/'), file.sha256), None)),
+            )
+            .collect()
+    }
+
+    /// The zip at `url`, fetched into `folder` the first time this call wants it; if that
+    /// failed, its failure again, without asking twice.
+    fn zip(&self, url: &str, folder: &Path, zips: &mut Zips) -> Result<PathBuf, Error> {
+        if let Some((_, got)) = zips.iter().find(|(u, _)| u == url) {
+            return got.clone();
         }
         let path = folder.join(format!(".{}.{}.zip.part", zips.len(), std::process::id()));
-        if let Err(e) = self.download(url, &path) {
+        let got = self.download(url, &path).map(|()| path.clone());
+        if got.is_err() {
             let _ = std::fs::remove_file(&path);
-            return Err(e);
         }
-        zips.push((url.to_owned(), path.clone()));
-        Ok(path)
+        zips.push((url.to_owned(), got.clone()));
+        got
     }
 
     /// Where a surface's maps are as a renderer reads them, here or not: its colour, normal, ARM
@@ -227,8 +231,11 @@ pub struct SurfaceFiles {
     pub height: Option<PathBuf>,
 }
 
-fn drop_zips(zips: &[(String, PathBuf)]) {
-    for (_, path) in zips {
+/// The zips one call fetched, by URL: each file, or why it couldn't be had.
+type Zips = Vec<(String, Result<PathBuf, Error>)>;
+
+fn drop_zips(zips: &Zips) {
+    for path in zips.iter().filter_map(|(_, got)| got.as_ref().ok()) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -370,6 +377,34 @@ mod tests {
         // No partial file left behind.
         let left: Vec<_> = std::fs::read_dir(dir.join("assets/b")).unwrap().collect();
         assert!(left.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_source_is_asked_first_and_a_mirror_only_when_it_fails() {
+        let dir = scratch("mirror");
+        let held = dir.join("held.bin");
+        std::fs::write(&held, b"the sea").unwrap();
+        let sha: &'static str = Box::leak(sha256(&held).unwrap().into_boxed_str());
+        // The mirror holds the file by its hash; the source is gone.
+        std::fs::create_dir_all(dir.join("mirror")).unwrap();
+        std::fs::rename(&held, dir.join("mirror").join(sha)).unwrap();
+        let url: &'static str =
+            Box::leak(format!("file://{}", dir.join("gone.bin").display()).into_boxed_str());
+        let file = File {
+            name: "sea.bin",
+            url,
+            bytes: 7,
+            sha256: sha,
+            member: None,
+        };
+        let mut fetcher = Fetcher::new(dir.join("assets"), "look-test/0");
+        fetcher.mirrors = vec![format!("file://{}/", dir.join("mirror").display())];
+        let tries = fetcher.tries(&file);
+        assert_eq!(tries[0], (url.to_owned(), None), "the source first");
+        assert!(tries[1].0.ends_with(&format!("mirror/{sha}")), "{tries:?}");
+        let paths = fetcher.fetch("s", &[file], |_| {}).unwrap();
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"the sea");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

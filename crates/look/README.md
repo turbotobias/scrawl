@@ -11,9 +11,10 @@ the other has.
   Jarod Guest, from Poly Haven (CC0 1.0)") and where to support its source. Show it beside the
   asset: CC0 needs no credit, but Poly Haven appreciates it and its API terms ask for a light one.
 - `fetch` (feature `fetch`): the files into a folder with `curl`, checked against their SHA-256 and
-  renamed into place; mirrors are tried first; a zipped file taken out with `unzip`, the zip fetched
-  once and thrown away. `Fetcher::surface` (feature `pack`) leaves every surface as a renderer reads
-  it: colour, normal, ARM (packed into `arm.png` when the source gave it apart) and height.
+  renamed into place, from the source first (with our User-Agent, as Poly Haven asks) and mirrors
+  only when it fails; a zipped file taken out with `unzip`, the zip fetched once and thrown away.
+  `Fetcher::surface` (feature `pack`) leaves every surface as a renderer reads it: colour, normal,
+  ARM (packed into `arm.png` when the source gave it apart) and height.
 - `bake`: a sky's light from its picture. The sun as one light that casts shadows, the rest as
   order-2 spherical harmonics, and an exposure that meters every sky alike; `Light::balanced`
   white-balances it to a white card, for a renderer whose pictures are white-balanced already.

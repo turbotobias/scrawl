@@ -159,7 +159,8 @@ exposure that holds from noon to night, a tone curve. The `look` crate is the on
 - `look::catalogue`: every sky and surface, its source, licence and checksums. PaceMap's ground
   materials are its ambientCG surfaces (`pace-map-bake materials`).
 - `look::credits`: who made each one, its credit line, and where to support its source.
-- `look::fetch`: the checked download, with mirrors; zipped files taken out, ARM packed.
+- `look::fetch`: the checked download, from the source first and mirrors only behind it; zipped
+  files taken out, ARM packed.
 - `look::bake`: a sky's sun, ambient light and exposure. PaceMap measures the sky it draws with it
   (`pace_world::sky::light`), white-balanced (`Light::balanced`) as its photographs are.
 - `look::shade` (`shade.wgsl`): functions with no bindings, prefixed `look_`: the BRDF, the sky's
