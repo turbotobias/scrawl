@@ -198,7 +198,9 @@ impl DeviceKind {
             Self::Card => (0.0, 0.02, 0.03, 0.25),
             Self::Display => (0.025, 0.05, 0.012, 0.3),
             Self::Laptop => (0.03, 0.018, 0.022, 0.3),
-            Self::Phone => (0.035, 0.09, 0.14, 0.45),
+            // An iPhone Pro: 2.5 mm round a 158 mm screen, 8.25 mm thick, its display's corners
+            // 0.065 screen heights and the body's that plus the border.
+            Self::Phone => (0.016, 0.055, 0.081, 0.5),
             Self::Tablet => (0.05, 0.06, 0.07, 0.4),
         }
     }
@@ -227,6 +229,35 @@ impl Motion {
         Self::PushIn,
         Self::Rise,
     ];
+}
+
+/// What holds the device up. Everything stands on something: under gravity a device either rests
+/// on a stand, lies on the floor, or (`Float`) hangs where it is put, for a void or space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Rest {
+    /// Leans back on a stand standing on the floor: its bottom edge on the base, its back
+    /// against the stand.
+    #[default]
+    Stand,
+    /// Lies on its back on the floor (a phone rocks onto its camera).
+    Table,
+    /// Held in the air at `lift`.
+    Float,
+}
+
+/// The ground the device stands on, at the real size of its pattern.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Surface {
+    Plain,
+    /// Poured concrete: fine grain and broad stains.
+    #[default]
+    Concrete,
+    /// Wooden boards, 14 cm wide, running away from the camera.
+    Wood,
+    /// 60 cm stone tiles with grout lines.
+    Tile,
 }
 
 /// What the picture is on.
@@ -270,8 +301,10 @@ pub struct Place {
     pub roll: f32,
     /// How much of the view the device fills.
     pub size: f32,
-    /// Height above the floor, in screen heights (a display's stand).
+    /// Height above the floor, in screen heights (a display's stand, or floating).
     pub lift: f32,
+    /// What holds it up.
+    pub rest: Rest,
 }
 
 impl Default for Place {
@@ -282,6 +315,7 @@ impl Default for Place {
             roll: 0.0,
             size: 0.74,
             lift: 0.14,
+            rest: Rest::Stand,
         }
     }
 }
@@ -308,7 +342,7 @@ pub struct Camera {
 impl Default for Camera {
     fn default() -> Self {
         Self {
-            fov: 28.0,
+            fov: 30.0,
             orbit: 0.0,
             height: 8.0,
             motion: Motion::Drift,
@@ -381,15 +415,21 @@ pub struct World {
     pub particles: f32,
     pub particle_color: Rgb,
     pub particle_size: f32,
+    /// What the floor is made of.
+    pub surface: Surface,
+    /// Hills on the horizon, far off in the haze.
+    pub hills: f32,
+    /// The sun's disc and glow in the sky.
+    pub sun: f32,
 }
 
 impl Default for World {
     fn default() -> Self {
         Self {
-            top: Rgb::hex(0xc4c8d0),
-            bottom: Rgb::hex(0xeaebee),
+            top: Rgb::hex(0x4a7fc1),
+            bottom: Rgb::hex(0xd8e3ec),
             floor_on: true,
-            floor: Rgb::hex(0xd8dade),
+            floor: Rgb::hex(0xbdb8ae),
             reflect: 0.18,
             rough: 0.45,
             grid: 0.0,
@@ -398,6 +438,9 @@ impl Default for World {
             particles: 0.0,
             particle_color: Rgb::hex(0xffffff),
             particle_size: 0.3,
+            surface: Surface::Concrete,
+            hills: 0.35,
+            sun: 0.6,
         }
     }
 }
@@ -535,8 +578,13 @@ pub const PROPS: &[Prop] = &[
         "place.lift",
         0.0,
         1.0,
-        "height above the floor, in screen heights",
+        "height above the floor, in screen heights (floating, or a display's stand)",
     ),
+    Prop {
+        path: "place.rest",
+        kind: Kind::Choice(&["stand", "table", "float"]),
+        about: "what holds the device up: leaning on a stand, lying on the floor, or floating",
+    },
     num(
         "camera.fov",
         12.0,
@@ -634,6 +682,13 @@ pub const PROPS: &[Prop] = &[
     ),
     color("world.particleColor", "particle colour"),
     num("world.particleSize", 0.0, 1.0, "particle size"),
+    Prop {
+        path: "world.surface",
+        kind: Kind::Choice(&["plain", "concrete", "wood", "tile"]),
+        about: "what the floor is made of, at its real size",
+    },
+    num("world.hills", 0.0, 1.0, "hills on the horizon, far off in the haze"),
+    num("world.sun", 0.0, 1.0, "the sun's disc and glow in the sky"),
     num("finish.exposure", -2.0, 2.0, "brightness in stops"),
     num("finish.bloom", 0.0, 1.0, "glow around bright parts"),
     num("finish.vignette", 0.0, 1.0, "darker corners"),
@@ -822,15 +877,144 @@ pub fn built_in() -> Vec<Preset> {
     };
     vec![
         preset("Studio", &|_| {}),
+        preset("Phone hero", &|e| {
+            e.set_device(DeviceKind::Phone);
+            e.device.color = Rgb::hex(0xbdb7ad);
+            e.place = Place {
+                tilt: 13.0,
+                turn: 20.0,
+                size: 0.82,
+                rest: Rest::Stand,
+                ..Place::default()
+            };
+            e.camera.height = 6.0;
+            e.camera.motion = Motion::PushIn;
+            e.camera.amount = 0.35;
+            e.camera.focus = 0.2;
+            e.light = Light {
+                direction: -48.0,
+                height: 38.0,
+                key: 1.25,
+                color: Rgb::hex(0xfff0dc),
+                fill: 0.15,
+                rim: 0.35,
+                rim_color: Rgb::hex(0xdde8ff),
+                ambient: 0.6,
+                glow: 0.3,
+                softness: 0.35,
+            };
+            e.world = World {
+                top: Rgb::hex(0x1f5aa8),
+                bottom: Rgb::hex(0xc9dcee),
+                floor: Rgb::hex(0xd9d4ca),
+                reflect: 0.18,
+                rough: 0.35,
+                fog: 0.25,
+                surface: Surface::Tile,
+                hills: 0.6,
+                sun: 0.6,
+                ..World::default()
+            };
+            e.finish = Finish {
+                exposure: 0.0,
+                bloom: 0.15,
+                vignette: 0.18,
+                grain: 0.04,
+            };
+        }),
+        preset("Golden hour", &|e| {
+            e.set_device(DeviceKind::Phone);
+            e.device.color = Rgb::hex(0x3b3b3d);
+            e.place = Place {
+                tilt: 14.0,
+                turn: -18.0,
+                size: 0.8,
+                rest: Rest::Stand,
+                ..Place::default()
+            };
+            e.camera.height = 5.0;
+            e.camera.motion = Motion::Drift;
+            e.camera.amount = 0.3;
+            e.camera.focus = 0.35;
+            e.light = Light {
+                direction: 150.0,
+                height: 9.0,
+                key: 1.7,
+                color: Rgb::hex(0xffb16a),
+                fill: 0.25,
+                rim: 0.4,
+                rim_color: Rgb::hex(0xffd8a8),
+                ambient: 0.45,
+                glow: 0.45,
+                softness: 0.3,
+            };
+            e.world = World {
+                top: Rgb::hex(0x3d4f86),
+                bottom: Rgb::hex(0xf4b382),
+                floor: Rgb::hex(0x9c8f80),
+                reflect: 0.12,
+                rough: 0.5,
+                fog: 0.4,
+                surface: Surface::Concrete,
+                hills: 0.6,
+                sun: 1.0,
+                ..World::default()
+            };
+            e.finish = Finish {
+                exposure: 0.0,
+                bloom: 0.3,
+                vignette: 0.25,
+                grain: 0.05,
+            };
+        }),
+        preset("Desk", &|e| {
+            e.set_device(DeviceKind::Phone);
+            e.device.color = Rgb::hex(0xe2e2df);
+            e.place = Place {
+                turn: -14.0,
+                size: 0.8,
+                rest: Rest::Table,
+                ..Place::default()
+            };
+            e.camera.height = 58.0;
+            e.camera.motion = Motion::Drift;
+            e.camera.amount = 0.25;
+            e.camera.focus = 0.45;
+            e.light = Light {
+                direction: -70.0,
+                height: 40.0,
+                key: 1.2,
+                color: Rgb::hex(0xffeedb),
+                fill: 0.2,
+                rim: 0.0,
+                ambient: 0.55,
+                glow: 0.4,
+                softness: 0.55,
+                ..Light::default()
+            };
+            e.world = World {
+                top: Rgb::hex(0x7d93ad),
+                bottom: Rgb::hex(0xe8e2d8),
+                floor: Rgb::hex(0x9a6b45),
+                reflect: 0.12,
+                rough: 0.45,
+                fog: 0.2,
+                surface: Surface::Wood,
+                hills: 0.0,
+                sun: 0.0,
+                ..World::default()
+            };
+            e.finish.vignette = 0.22;
+        }),
         preset("Night desk", &|e| {
             e.set_device(DeviceKind::Laptop);
             e.device.color = Rgb::hex(0x9ea2a9);
             e.place = Place {
                 tilt: 14.0,
                 turn: -22.0,
-                roll: 0.0,
                 size: 0.8,
                 lift: 0.0,
+                ..Place::default()
             };
             e.camera.height = 16.0;
             e.camera.focus = 0.45;
@@ -847,12 +1031,15 @@ pub fn built_in() -> Vec<Preset> {
                 softness: 0.7,
             };
             e.world = World {
-                top: Rgb::hex(0x07080d),
-                bottom: Rgb::hex(0x161a26),
-                floor: Rgb::hex(0x3a281c),
-                reflect: 0.22,
-                rough: 0.55,
-                fog: 0.25,
+                top: Rgb::hex(0x060812),
+                bottom: Rgb::hex(0x1d2540),
+                floor: Rgb::hex(0x5a3a26),
+                reflect: 0.2,
+                rough: 0.5,
+                fog: 0.5,
+                surface: Surface::Wood,
+                hills: 0.3,
+                sun: 0.0,
                 ..World::default()
             };
             e.finish = Finish {
@@ -883,7 +1070,7 @@ pub fn built_in() -> Vec<Preset> {
             };
             e.world = World {
                 top: Rgb::hex(0x090414),
-                bottom: Rgb::hex(0x2a0c3d),
+                bottom: Rgb::hex(0x3a1050),
                 floor: Rgb::hex(0x0b0912),
                 reflect: 0.55,
                 rough: 0.25,
@@ -893,6 +1080,9 @@ pub fn built_in() -> Vec<Preset> {
                 particles: 0.45,
                 particle_color: Rgb::hex(0x58e6ff),
                 particle_size: 0.25,
+                surface: Surface::Tile,
+                hills: 0.45,
+                sun: 0.0,
                 ..World::default()
             };
             e.finish = Finish {
@@ -908,50 +1098,55 @@ pub fn built_in() -> Vec<Preset> {
             e.place = Place {
                 tilt: 0.0,
                 turn: -12.0,
-                roll: 0.0,
                 size: 0.66,
                 lift: 0.22,
+                ..Place::default()
             };
             e.camera.motion = Motion::PushIn;
             e.camera.amount = 0.3;
             e.camera.focus = 0.15;
-            e.light.key = 1.3;
+            e.light.key = 1.1;
             e.light.softness = 0.85;
             e.light.glow = 0.15;
             e.world = World {
-                top: Rgb::hex(0xf2f2f0),
-                bottom: Rgb::hex(0xfbfbfa),
-                floor: Rgb::hex(0xe6e4e0),
-                reflect: 0.06,
-                rough: 0.8,
-                fog: 0.0,
+                top: Rgb::hex(0xdfe3e8),
+                bottom: Rgb::hex(0xf6f6f4),
+                floor: Rgb::hex(0xe2dfda),
+                reflect: 0.1,
+                rough: 0.5,
+                fog: 0.6,
+                surface: Surface::Tile,
+                hills: 0.0,
+                sun: 0.0,
                 ..World::default()
             };
             e.finish.vignette = 0.08;
         }),
         preset("Sunset", &|e| {
             e.place.turn = 24.0;
-            e.place.tilt = 4.0;
+            e.place.tilt = 10.0;
             e.camera.height = 4.0;
             e.light = Light {
-                direction: 75.0,
-                height: 12.0,
-                key: 1.6,
-                color: Rgb::hex(0xffa25a),
+                direction: 155.0,
+                height: 7.0,
+                key: 1.8,
+                color: Rgb::hex(0xff9a52),
                 fill: 0.3,
-                rim: 1.0,
+                rim: 0.6,
                 rim_color: Rgb::hex(0xffcf8a),
                 ambient: 0.4,
                 glow: 0.4,
                 softness: 0.35,
             };
             e.world = World {
-                top: Rgb::hex(0x3b2a6b),
+                top: Rgb::hex(0x2d2463),
                 bottom: Rgb::hex(0xf39a6b),
-                floor: Rgb::hex(0xc98f6a),
-                reflect: 0.3,
+                floor: Rgb::hex(0xb08a70),
+                reflect: 0.2,
                 rough: 0.4,
-                fog: 0.3,
+                fog: 0.45,
+                hills: 0.7,
+                sun: 1.0,
                 ..World::default()
             };
             e.finish.bloom = 0.3;
@@ -964,6 +1159,7 @@ pub fn built_in() -> Vec<Preset> {
                 roll: -4.0,
                 size: 0.7,
                 lift: 0.5,
+                rest: Rest::Float,
             };
             e.camera.motion = Motion::Orbit;
             e.camera.amount = 0.4;
@@ -988,6 +1184,8 @@ pub fn built_in() -> Vec<Preset> {
                 particles: 0.85,
                 particle_color: Rgb::hex(0xe8eeff),
                 particle_size: 0.12,
+                hills: 0.0,
+                sun: 0.0,
                 ..World::default()
             };
             e.finish = Finish {
@@ -1001,14 +1199,12 @@ pub fn built_in() -> Vec<Preset> {
             e.set_device(DeviceKind::Tablet);
             e.device.color = Rgb::hex(0xf7f5f0);
             e.place = Place {
-                tilt: 0.0,
-                turn: 0.0,
-                roll: 0.0,
                 size: 0.78,
-                lift: 0.05,
+                rest: Rest::Table,
+                ..Place::default()
             };
             e.camera.motion = Motion::Still;
-            e.camera.height = 4.0;
+            e.camera.height = 62.0;
             e.camera.focus = 0.0;
             e.light.direction = -20.0;
             e.light.height = 55.0;
@@ -1021,7 +1217,10 @@ pub fn built_in() -> Vec<Preset> {
                 floor: Rgb::hex(0xeee7da),
                 reflect: 0.0,
                 rough: 1.0,
-                fog: 0.0,
+                fog: 0.2,
+                surface: Surface::Plain,
+                hills: 0.0,
+                sun: 0.0,
                 ..World::default()
             };
             e.finish = Finish {
@@ -1043,39 +1242,18 @@ pub fn built_in() -> Vec<Preset> {
             e.light.glow = 0.5;
             e.world = World {
                 top: Rgb::hex(0x0b2350),
-                bottom: Rgb::hex(0x17407e),
+                bottom: Rgb::hex(0x2a5aa0),
                 floor: Rgb::hex(0x123468),
                 reflect: 0.1,
                 rough: 0.6,
                 grid: 0.55,
                 grid_color: Rgb::hex(0xb9d4ff),
-                fog: 0.2,
+                fog: 0.3,
+                surface: Surface::Plain,
+                hills: 0.25,
+                sun: 0.0,
                 ..World::default()
             };
-        }),
-        preset("Phone hero", &|e| {
-            e.set_device(DeviceKind::Phone);
-            e.place = Place {
-                tilt: 8.0,
-                turn: 22.0,
-                roll: 3.0,
-                size: 0.8,
-                lift: 0.18,
-            };
-            e.camera.motion = Motion::PushIn;
-            e.camera.amount = 0.45;
-            e.camera.focus = 0.4;
-            e.world = World {
-                top: Rgb::hex(0x0e3a3f),
-                bottom: Rgb::hex(0x3fa39a),
-                floor: Rgb::hex(0x1f5f5c),
-                reflect: 0.35,
-                rough: 0.3,
-                fog: 0.2,
-                ..World::default()
-            };
-            e.light.rim = 1.0;
-            e.finish.bloom = 0.25;
         }),
     ]
 }
@@ -1259,9 +1437,53 @@ pub struct Part {
     pub color: V,
     pub rough: f32,
     pub metal: f32,
+    /// Casts shadows and darkens what is near it: the body and the stand. Buttons, lenses and
+    /// the glass on a body don't (the body already does), which keeps the pass fast.
+    pub casts: bool,
+    /// A clear coat over the colour (0–1): polished glass on a phone's face and back.
+    pub coat: f32,
 }
 
+const IDENTITY: Rot = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
 impl Part {
+    fn new(center: V, axes: Rot, half: V, radius: f32, bevel: f32) -> Self {
+        Self {
+            center,
+            axes,
+            half,
+            radius,
+            bevel,
+            color: [0.5; 3],
+            rough: 0.5,
+            metal: 0.0,
+            casts: false,
+            coat: 0.0,
+        }
+    }
+
+    fn finish(mut self, color: V, rough: f32, metal: f32, coat: f32) -> Self {
+        self.color = color;
+        self.rough = rough;
+        self.metal = metal;
+        self.coat = coat;
+        self
+    }
+
+    fn casting(mut self) -> Self {
+        self.casts = true;
+        self
+    }
+
+    /// This part placed by `axes` about the origin, then moved to `origin`.
+    fn moved(&self, origin: V, axes: &Rot) -> Self {
+        Self {
+            center: add(origin, apply(axes, self.center)),
+            axes: compose(axes, &self.axes),
+            ..self.clone()
+        }
+    }
+
     fn corners(&self) -> Vec<V> {
         let mut out = Vec::with_capacity(8);
         for sx in [-1.0, 1.0] {
@@ -1279,19 +1501,10 @@ impl Part {
     }
 
     fn lowest(&self) -> f32 {
-        let mut low = f32::MAX;
-        for sx in [-1.0, 1.0] {
-            for sy in [-1.0, 1.0] {
-                for sz in [-1.0, 1.0] {
-                    let corner = apply(
-                        &self.axes,
-                        [self.half[0] * sx, self.half[1] * sy, self.half[2] * sz],
-                    );
-                    low = low.min(self.center[1] + corner[1]);
-                }
-            }
-        }
-        low
+        self.corners()
+            .iter()
+            .map(|c| c[1])
+            .fold(f32::MAX, f32::min)
     }
 }
 
@@ -1306,6 +1519,10 @@ pub struct Screen {
     pub half: [f32; 2],
     pub radius: f32,
     pub gloss: f32,
+    /// A phone's Dynamic Island over the picture: centre x, y and half width, height along the
+    /// screen's x and y, and its corner radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub island: Option<[f32; 5]>,
 }
 
 impl Screen {
@@ -1334,6 +1551,211 @@ impl Screen {
 pub struct Geometry {
     pub parts: Vec<Part>,
     pub screen: Screen,
+    /// The parts the camera keeps in the frame: the device, and what it stands on.
+    pub framed: Vec<usize>,
+}
+
+/// World units in a metre: the screen is 1 high, so a phone's world is bigger than a display's.
+pub fn units_per_metre(kind: DeviceKind) -> f32 {
+    match kind {
+        DeviceKind::Phone => 1.0 / 0.155,
+        DeviceKind::Tablet => 1.0 / 0.24,
+        DeviceKind::Laptop => 1.0 / 0.19,
+        DeviceKind::Display => 1.0 / 0.33,
+        DeviceKind::Card => 1.0 / 0.2,
+    }
+}
+
+/// A slab device (card, phone, tablet) in its own frame: centred on the origin, x right, y up,
+/// its screen facing +z. Returns the parts, which one carries the screen, the screen's half size
+/// and corner radius, the island, and the body's half size.
+struct Slab {
+    parts: Vec<Part>,
+    screen_part: usize,
+    screen_half: [f32; 2],
+    screen_radius: f32,
+    island: Option<[f32; 5]>,
+    half: V,
+    /// How far the back's most raised point stands out, and how far up from the bottom it is:
+    /// what a phone lying on its back rocks onto.
+    bump: Option<(f32, f32)>,
+}
+
+fn slab(env: &Environment, w: f32) -> Slab {
+    let d = &env.device;
+    let h = 1.0_f32;
+    // A phone held sideways keeps its own proportions: its sizes go by its long side.
+    let k = if d.kind == DeviceKind::Phone && w > 1.0 {
+        w
+    } else {
+        1.0
+    };
+    let b = d.bezel * k;
+    let (hx, hy, hz) = (w / 2.0 + b, h / 2.0 + b, (d.depth * k / 2.0).max(0.002));
+    let radius = (d.corners * k).min(hx.min(hy));
+    let screen_radius = if b > 0.0 {
+        (radius - b).max(radius * 0.25)
+    } else {
+        radius
+    };
+    let body = d.color.linear();
+    if d.kind != DeviceKind::Phone {
+        let metal = if d.kind == DeviceKind::Tablet { 0.85 } else { 0.2 };
+        let part = Part::new([0.0; 3], IDENTITY, [hx, hy, hz], radius, (hz * 0.8).min(0.012))
+            .finish(body, 0.35, metal, 0.0)
+            .casting();
+        return Slab {
+            parts: vec![part],
+            screen_part: 0,
+            screen_half: [w / 2.0, h / 2.0],
+            screen_radius,
+            island: None,
+            half: [hx, hy, hz],
+            bump: None,
+        };
+    }
+    // An iPhone Pro, in the picture's shape. Sizes are in its own screen heights (the long side
+    // of the screen), measured off a 16 Pro Max: `u` is that height in world units.
+    let portrait = w <= 1.0;
+    let u = if portrait { h } else { w };
+    let short = if portrait { w } else { h };
+    // The frame is titanium; the glass sits in it, a hair proud, inset by the frame's lip.
+    let frame = Part::new(
+        [0.0; 3],
+        IDENTITY,
+        [hx, hy, hz],
+        radius,
+        (0.0068 * u).min(hz * 0.6),
+    )
+    .finish(body, 0.3, 1.0, 0.0)
+    .casting();
+    let lip = 0.0034 * u;
+    let glass_half = 0.0011 * u;
+    let proud = 0.0004 * u;
+    let glass_z = hz + proud - glass_half;
+    let face = Part::new(
+        [0.0, 0.0, glass_z],
+        IDENTITY,
+        [hx - lip, hy - lip, glass_half],
+        radius - lip,
+        glass_half * 0.8,
+    )
+    .finish([0.0035, 0.0037, 0.004], 0.05, 0.0, 1.0);
+    let back_tint = Rgb(d.color.0).mix(Rgb::hex(0xffffff), 0.06).linear();
+    let back = Part::new(
+        [0.0, 0.0, -glass_z],
+        IDENTITY,
+        [hx - lip, hy - lip, glass_half],
+        radius - lip,
+        glass_half * 0.8,
+    )
+    .finish(back_tint, 0.48, 0.0, 0.35);
+    let mut parts = vec![frame, face, back];
+
+    // The camera plateau, top left as you look at the back (+x from the front), and its lenses.
+    // Positions are along the phone's long side (`along`) and across it (`across`).
+    let place = |across: f32, along: f32, z: f32| -> V {
+        if portrait {
+            [across, along, z]
+        } else {
+            // Landscape: the phone's top is to the left.
+            [-along, across, z]
+        }
+    };
+    let (long_half, short_half) = if portrait { (hy, hx) } else { (hx, hy) };
+    let side = 0.272 * u;
+    let margin = 0.027 * u;
+    let plateau_half = 0.0021 * u;
+    let back_face = hz + proud;
+    let plateau_z = -(back_face + plateau_half) + 0.0002 * u;
+    let (pc_across, pc_along) = (
+        short_half - margin - side / 2.0,
+        long_half - margin - side / 2.0,
+    );
+    let plateau = Part::new(
+        place(pc_across, pc_along, plateau_z),
+        IDENTITY,
+        [side / 2.0, side / 2.0, plateau_half],
+        0.056 * u,
+        0.0014 * u,
+    )
+    .finish(back_tint, 0.14, 0.0, 1.0);
+    parts.push(plateau);
+    let lens_r = 0.046 * u;
+    let lens_half = 0.0034 * u;
+    let lens_z = plateau_z - plateau_half - lens_half + 0.0012 * u;
+    let step = 0.061 * u;
+    let mut bump = (0.0_f32, f32::MAX);
+    for (da, dl) in [(step, step), (step, -step), (-step, 0.0)] {
+        let center = place(pc_across + da, pc_along + dl, lens_z);
+        parts.push(
+            Part::new(center, IDENTITY, [lens_r, lens_r, lens_half], lens_r, 0.0012 * u)
+                .finish([0.012, 0.013, 0.016], 0.06, 0.5, 1.0),
+        );
+        let out = -(lens_z - lens_half) - back_face;
+        let up = pc_along + dl - lens_r + long_half;
+        if up < bump.1 {
+            bump = (out, up);
+        }
+    }
+
+    // The buttons stand out of the frame's flat sides: the Action button and volume on the
+    // left, the side button and Camera Control on the right. `from_top` and `length` along the
+    // long side; Camera Control is sapphire, nearly flush.
+    let buttons: [(f32, f32, f32, bool); 5] = [
+        (-1.0, 0.185, 0.05, false),
+        (-1.0, 0.275, 0.085, false),
+        (-1.0, 0.37, 0.085, false),
+        (1.0, 0.30, 0.125, false),
+        (1.0, 0.66, 0.115, true),
+    ];
+    for (sign, from_top, length, sapphire) in buttons {
+        let thick = 0.0085 * u;
+        let out = if sapphire { 0.0009 * u } else { 0.0026 * u };
+        let half_out = 0.003 * u;
+        let along = long_half - from_top * u;
+        // Its own x runs along the phone, y through its thickness, z out of the side.
+        let (axes, center) = if portrait {
+            let x = [0.0, sign * -1.0, 0.0];
+            let axes = [x, [0.0, 0.0, 1.0], cross(x, [0.0, 0.0, 1.0])];
+            (axes, [sign * (hx + out - half_out), along, 0.0])
+        } else {
+            let x = [sign * -1.0, 0.0, 0.0];
+            let axes = [x, [0.0, 0.0, 1.0], cross(x, [0.0, 0.0, 1.0])];
+            (axes, [-along, sign * (hy + out - half_out), 0.0])
+        };
+        let (color, rough, metal, coat) = if sapphire {
+            ([0.02, 0.021, 0.024], 0.08, 0.0, 1.0)
+        } else {
+            (body, 0.3, 1.0, 0.0)
+        };
+        parts.push(
+            Part::new(center, axes, [length * u / 2.0, thick, half_out], thick, 0.0016 * u)
+                .finish(color, rough, metal, coat),
+        );
+    }
+
+    // The Dynamic Island: 126 × 37 pt on a 440 pt wide screen, 11 pt below its top edge.
+    let (iw, ih, gap) = (0.286 * short, 0.0387 * u, 0.0115 * u);
+    let island = if portrait {
+        [0.0, h / 2.0 - gap - ih / 2.0, iw / 2.0, ih / 2.0, ih / 2.0]
+    } else {
+        [-w / 2.0 + gap + ih / 2.0, 0.0, ih / 2.0, iw / 2.0, ih / 2.0]
+    };
+    Slab {
+        parts,
+        screen_part: 1,
+        screen_half: [w / 2.0, h / 2.0],
+        screen_radius: (radius - b).max(0.0),
+        island: Some(island),
+        half: [hx, hy, hz],
+        bump: Some(bump),
+    }
+}
+
+/// Brushed aluminium for stands.
+fn aluminium() -> V {
+    Rgb::hex(0xc3c6cb).linear()
 }
 
 /// The device for a picture `aspect` (width / height) wide.
@@ -1355,35 +1777,144 @@ pub fn geometry(env: &Environment, aspect: f32) -> Geometry {
     } else {
         radius
     };
-    let panel = |center: V, axes: Rot| Part {
-        center,
-        axes,
-        half: [hx, hy, hz],
-        radius,
-        bevel,
-        color: body,
-        rough: 0.35,
-        metal,
+    let panel = |center: V, axes: Rot| {
+        Part::new(center, axes, [hx, hy, hz], radius, bevel)
+            .finish(body, 0.35, metal, 0.0)
+            .casting()
     };
-    let screen_of = |part: &Part| Screen {
-        part: 0,
+    let screen_of = |part: &Part, index: usize, half: [f32; 2], radius: f32| Screen {
+        part: index,
         center: add(part.center, mul(part.axes[2], part.half[2])),
         x: part.axes[0],
         y: part.axes[1],
-        half: [w / 2.0, h / 2.0],
-        radius: screen_radius,
+        half,
+        radius,
         gloss: d.gloss,
+        island: None,
     };
     let lighter = Rgb(d.color.0).mix(Rgb::hex(0xffffff), 0.12).linear();
     match d.kind {
         DeviceKind::Card | DeviceKind::Phone | DeviceKind::Tablet => {
-            let axes = compose(&rot_y(p.turn), &compose(&rot_x(-p.tilt), &rot_z(p.roll)));
-            let mut part = panel([0.0, 0.0, 0.0], axes);
-            let low = part.lowest();
-            part.center[1] = p.lift - low;
-            let screen = screen_of(&part);
+            let slab = slab(env, w);
+            let [hx, hy, hz] = slab.half;
+            let turn = rot_y(p.turn);
+            let mut parts: Vec<Part>;
+            let mut stand = Vec::new();
+            match p.rest {
+                Rest::Float => {
+                    let axes = compose(&turn, &compose(&rot_x(-p.tilt), &rot_z(p.roll)));
+                    parts = slab.parts.iter().map(|q| q.moved([0.0; 3], &axes)).collect();
+                    let low = parts.iter().map(Part::lowest).fold(f32::MAX, f32::min);
+                    for q in &mut parts {
+                        q.center[1] += p.lift - low;
+                    }
+                }
+                Rest::Table => {
+                    // On its back; a phone rocks onto its camera, its top raised that much.
+                    let rock = slab
+                        .bump
+                        .map_or(0.0, |(out, up)| (out / up.max(0.05)).atan().to_degrees());
+                    let axes = compose(&turn, &compose(&rot_x(-(90.0 - rock)), &rot_z(p.roll)));
+                    parts = slab.parts.iter().map(|q| q.moved([0.0; 3], &axes)).collect();
+                    let low = parts.iter().map(Part::lowest).fold(f32::MAX, f32::min);
+                    for q in &mut parts {
+                        q.center[1] -= low;
+                    }
+                }
+                Rest::Stand => {
+                    // Leaning back on a stand: its back-bottom edge on the base, its back on the
+                    // stand's plate, a lip in front of its bottom edge. Built facing +z, then
+                    // turned.
+                    let tilt = p.tilt.clamp(6.0, 35.0);
+                    let lean = rot_x(-tilt);
+                    // Its sizes are a real stand's, in millimetres.
+                    let mm = units_per_metre(d.kind) / 1000.0;
+                    let base_h = 6.0 * mm;
+                    let edge = apply(&lean, [0.0, -hy, -hz]);
+                    let center = [0.0, base_h - edge[1], -edge[2]];
+                    parts = slab.parts.iter().map(|q| q.moved(center, &lean)).collect();
+                    let width = (2.0 * hx * 0.78).min(1.4);
+                    let metal_color = aluminium();
+                    let front = add(center, apply(&lean, [0.0, -hy, hz]));
+                    let lip_h = 6.0 * mm;
+                    let lip_d = 4.0 * mm;
+                    let lip = Part::new(
+                        [0.0, base_h + lip_h / 2.0, front[2] + lip_d / 2.0 + 0.002],
+                        IDENTITY,
+                        [width / 2.0, lip_h / 2.0, lip_d / 2.0],
+                        lip_d * 0.45,
+                        lip_d * 0.4,
+                    )
+                    .finish(metal_color, 0.38, 0.9, 0.0)
+                    .casting();
+                    let plate_t = 4.0 * mm;
+                    let plate_l = (hy * 2.0 * 0.5).min(0.6);
+                    let plate = Part::new(
+                        [0.0, -hy + plate_l / 2.0, -hz - plate_t / 2.0 - 0.6 * mm],
+                        IDENTITY,
+                        [width * 0.42, plate_l / 2.0, plate_t / 2.0],
+                        0.02,
+                        plate_t * 0.4,
+                    )
+                    .finish(metal_color, 0.38, 0.9, 0.0)
+                    .casting()
+                    .moved(center, &lean);
+                    // A strut from the plate's top down to the back of the base.
+                    let top = add(
+                        center,
+                        apply(&lean, [0.0, -hy + plate_l * 0.9, -hz - plate_t * 1.2]),
+                    );
+                    let foot = [0.0, base_h, top[2] - (top[1] - base_h) * 0.55];
+                    let along = sub(top, foot);
+                    let length = dot(along, along).sqrt();
+                    let y_axis = norm(along);
+                    let x_axis = [1.0, 0.0, 0.0];
+                    let z_axis = cross(x_axis, y_axis);
+                    let strut = Part::new(
+                        mul(add(top, foot), 0.5),
+                        [x_axis, y_axis, z_axis],
+                        [width * 0.32, length / 2.0, plate_t / 2.0],
+                        0.015,
+                        plate_t * 0.4,
+                    )
+                    .finish(metal_color, 0.38, 0.9, 0.0)
+                    .casting();
+                    // The base lies flat: its own x–y is the floor's plane.
+                    let (back_z, front_z) = (foot[2] - 12.0 * mm, front[2] + lip_d + 10.0 * mm);
+                    let base = Part::new(
+                        [0.0, base_h / 2.0, (back_z + front_z) / 2.0],
+                        rot_x(-90.0),
+                        [width / 2.0 + 0.02, (front_z - back_z) / 2.0, base_h / 2.0],
+                        8.0 * mm,
+                        base_h * 0.35,
+                    )
+                    .finish(metal_color, 0.42, 0.9, 0.0)
+                    .casting();
+                    stand = vec![base, lip, plate, strut];
+                    parts = parts.iter().map(|q| q.moved([0.0; 3], &turn)).collect();
+                    stand = stand.iter().map(|q| q.moved([0.0; 3], &turn)).collect();
+                }
+            }
+            let body = &parts[0];
+            let face = &parts[slab.screen_part];
+            let mut screen = Screen {
+                part: slab.screen_part,
+                center: add(face.center, mul(face.axes[2], face.half[2])),
+                x: body.axes[0],
+                y: body.axes[1],
+                half: slab.screen_half,
+                radius: slab.screen_radius,
+                gloss: d.gloss,
+                island: slab.island,
+            };
+            if slab.screen_part == 0 {
+                screen.radius = screen_radius;
+            }
+            let device = parts.len();
+            parts.extend(stand);
             Geometry {
-                parts: vec![part],
+                framed: (0..parts.len()).filter(|&i| i < device.min(1) || i >= device).collect(),
+                parts,
                 screen,
             }
         }
@@ -1395,30 +1926,29 @@ pub fn geometry(env: &Environment, aspect: f32) -> Geometry {
             part.center[1] = p.lift + 0.02 - low;
             let neck_h = part.center[1];
             let back = -hz - 0.03;
-            let neck = Part {
-                center: apply(&stand, [0.0, neck_h / 2.0, back]),
-                axes: stand,
-                half: [0.06, neck_h / 2.0, 0.018],
-                radius: 0.02,
-                bevel: 0.01,
-                color: lighter,
-                rough: 0.3,
-                metal: 0.7,
-            };
-            let foot = Part {
-                center: apply(&stand, [0.0, 0.009, back + 0.06]),
-                axes: stand,
-                half: [(hx * 0.42).min(0.4), 0.009, 0.17],
-                radius: 0.05,
-                bevel: 0.006,
-                color: lighter,
-                rough: 0.3,
-                metal: 0.7,
-            };
-            let screen = screen_of(&part);
+            let neck = Part::new(
+                apply(&stand, [0.0, neck_h / 2.0, back]),
+                stand,
+                [0.06, neck_h / 2.0, 0.018],
+                0.02,
+                0.01,
+            )
+            .finish(lighter, 0.3, 0.7, 0.0)
+            .casting();
+            let foot = Part::new(
+                apply(&stand, [0.0, 0.009, back + 0.06]),
+                stand,
+                [(hx * 0.42).min(0.4), 0.009, 0.17],
+                0.05,
+                0.006,
+            )
+            .finish(lighter, 0.3, 0.7, 0.0)
+            .casting();
+            let screen = screen_of(&part, 0, [w / 2.0, h / 2.0], screen_radius);
             Geometry {
                 parts: vec![part, neck, foot],
                 screen,
+                framed: vec![0],
             }
         }
         DeviceKind::Laptop => {
@@ -1429,30 +1959,28 @@ pub fn geometry(env: &Environment, aspect: f32) -> Geometry {
             let lid_center = apply(&turn, add(hinge, apply(&rot_x(-p.tilt), [0.0, hy, -hz])));
             let lid = panel(lid_center, lid_axes);
             let depth = (h * 0.62 + b) / 2.0;
-            let base = Part {
-                center: apply(&turn, [0.0, base_h, depth]),
-                axes: turn,
-                half: [hx, base_h, depth],
-                radius: radius.min(0.04),
-                bevel: 0.008,
-                color: body,
-                rough: 0.35,
-                metal,
-            };
-            let deck = Part {
-                center: apply(&turn, [0.0, base_h * 2.0 + 0.0005, depth * 0.78]),
-                axes: turn,
-                half: [hx * 0.86, 0.0008, depth * 0.42],
-                radius: 0.01,
-                bevel: 0.0005,
-                color: Rgb(d.color.0).scaled(0.35).linear(),
-                rough: 0.7,
-                metal: 0.0,
-            };
-            let screen = screen_of(&lid);
+            let base = Part::new(
+                apply(&turn, [0.0, base_h, depth]),
+                turn,
+                [hx, base_h, depth],
+                radius.min(0.04),
+                0.008,
+            )
+            .finish(body, 0.35, metal, 0.0)
+            .casting();
+            let deck = Part::new(
+                apply(&turn, [0.0, base_h * 2.0 + 0.0005, depth * 0.78]),
+                turn,
+                [hx * 0.86, 0.0008, depth * 0.42],
+                0.01,
+                0.0005,
+            )
+            .finish(Rgb(d.color.0).scaled(0.35).linear(), 0.7, 0.0, 0.0);
+            let screen = screen_of(&lid, 0, [w / 2.0, h / 2.0], screen_radius);
             Geometry {
                 parts: vec![lid, base, deck],
                 screen,
+                framed: vec![0, 1, 2],
             }
         }
     }
@@ -1513,6 +2041,47 @@ fn fit_distance(points: &[V], target: V, dir: V, tan_half: f32, aspect: f32, siz
     far
 }
 
+/// Where to aim and how far back to stand so `points` fill `size` of the frame, centred in it as
+/// the camera sees them (perspective puts a box's middle off its picture's middle).
+fn centred_fit(
+    points: &[V],
+    aim: V,
+    dir: V,
+    tan_half: f32,
+    aspect: f32,
+    size: f32,
+) -> (V, f32) {
+    let mut aim = aim;
+    let mut distance = fit_distance(points, aim, dir, tan_half, aspect, size);
+    for _ in 0..4 {
+        let eye = add(aim, mul(dir, distance));
+        let forward = norm(sub(aim, eye));
+        let right = norm(cross(forward, [0.0, 1.0, 0.0]));
+        let up = cross(right, forward);
+        let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+        for &p in points {
+            let v = sub(p, eye);
+            let z = dot(v, forward).max(0.05);
+            let x = dot(v, right) / (z * tan_half * aspect);
+            let y = dot(v, up) / (z * tan_half);
+            (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+        }
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        if cx.abs() < 0.002 && cy.abs() < 0.002 {
+            break;
+        }
+        aim = add(
+            aim,
+            add(
+                mul(right, cx * distance * tan_half * aspect),
+                mul(up, cy * distance * tan_half),
+            ),
+        );
+        distance = fit_distance(points, aim, dir, tan_half, aspect, size);
+    }
+    (aim, distance)
+}
+
 fn smooth(u: f32) -> f32 {
     let u = u.clamp(0.0, 1.0);
     u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
@@ -1531,20 +2100,39 @@ pub fn camera_keys(
     let screen = &geometry.screen;
     let tan_half = (cam.fov.clamp(12.0, 90.0) / 2.0).to_radians().tan();
     let center = screen.center;
-    let base_dir = direction(cam.orbit, cam.height);
-    // The whole panel the screen is on fits (its bezel and edges too), not just the screen; a
-    // laptop's keyboard too. A display's stand may leave the frame.
-    let outline = match env.device.kind {
-        DeviceKind::Laptop => geometry.parts.iter().flat_map(Part::corners).collect(),
-        _ => geometry
-            .parts
-            .get(screen.part)
-            .map(Part::corners)
-            .unwrap_or_else(|| screen.corners().to_vec()),
+    // A device lying on the floor is seen from above; standing, from about eye level.
+    let lying = env.place.rest == Rest::Table
+        && matches!(
+            env.device.kind,
+            DeviceKind::Card | DeviceKind::Phone | DeviceKind::Tablet
+        );
+    let height = if lying {
+        cam.height.max(35.0)
+    } else {
+        cam.height
     };
-    let fit = fit_distance(
+    let base_dir = direction(cam.orbit, height);
+    // The whole device fits (its bezel and edges too), and what it stands on; a laptop's
+    // keyboard too. A display's stand may leave the frame.
+    let mut outline: Vec<V> = geometry
+        .framed
+        .iter()
+        .filter_map(|&i| geometry.parts.get(i))
+        .flat_map(Part::corners)
+        .collect();
+    if outline.is_empty() {
+        outline = screen.corners().to_vec();
+    }
+    // Aimed at the middle of all of it, so the device and its stand sit centred.
+    let (lo, hi) = outline.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| {
+        (
+            [lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])],
+            [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])],
+        )
+    });
+    let (aim, fit) = centred_fit(
         &outline,
-        center,
+        mul(add(lo, hi), 0.5),
         base_dir,
         tan_half,
         out_aspect.max(0.1),
@@ -1560,7 +2148,7 @@ pub fn camera_keys(
         let u = ((t - start_ms as f64) as f32 / span).clamp(0.0, 1.0);
         let secs = t as f32 / 1000.0;
         let tau = std::f32::consts::TAU;
-        let (mut az, mut el, mut dist) = (cam.orbit, cam.height, fit);
+        let (mut az, mut el, mut dist) = (cam.orbit, height, fit);
         match cam.motion {
             Motion::Still => {}
             Motion::Drift => {
@@ -1579,7 +2167,9 @@ pub fn camera_keys(
             .clamp(-screen.half[0] * slack, screen.half[0] * slack);
         let ty = ((0.5 - uv[1]) * 2.0 * screen.half[1])
             .clamp(-screen.half[1] * slack, screen.half[1] * slack);
-        let target = add(center, add(mul(screen.x, tx), mul(screen.y, ty)));
+        // From the middle of the whole toward the screen as the zoom goes in.
+        let base = add(aim, mul(sub(center, aim), slack));
+        let target = add(base, add(mul(screen.x, tx), mul(screen.y, ty)));
         dist /= scale;
         let mut eye = add(target, mul(direction(az, el), dist));
         if floor && eye[1] < 0.04 {
@@ -1625,6 +2215,12 @@ pub struct WorldPlan {
     pub grid: f32,
     pub grid_color: V,
     pub fog: f32,
+    /// 0 plain, 1 concrete, 2 wood, 3 tile.
+    pub surface: u32,
+    pub hills: f32,
+    pub sun: f32,
+    /// World units in a metre, for the floor's pattern and the haze.
+    pub metres: f32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1701,6 +2297,15 @@ pub fn plan(
         grid: w.grid,
         grid_color: w.grid_color.linear(),
         fog: w.fog,
+        surface: match w.surface {
+            Surface::Plain => 0,
+            Surface::Concrete => 1,
+            Surface::Wood => 2,
+            Surface::Tile => 3,
+        },
+        hills: w.hills,
+        sun: w.sun,
+        metres: units_per_metre(env.device.kind),
     };
     let screen = &geometry.screen;
     let particles = ParticlesPlan {
@@ -1945,7 +2550,9 @@ mod tests {
         let distance = dot(sub(eye, target), sub(eye, target)).sqrt();
         let tan_half = (env.camera.fov / 2.0).to_radians().tan();
         let dir = norm(sub(eye, target));
-        let outline = g.parts[g.screen.part].corners();
+        // The device and its stand, all of it, fill the frame.
+        let outline: Vec<V> = g.framed.iter().flat_map(|&i| g.parts[i].corners()).collect();
+        assert!(g.framed.len() > 1, "the stand is framed too");
         assert!(fits(
             &outline,
             target,
@@ -1965,7 +2572,8 @@ mod tests {
             env.place.size
         ));
 
-        // A 2× zoom at the top left halves the distance and aims into that quarter.
+        // A 2× zoom at the top left halves the distance and aims halfway from the middle of the
+        // whole to the screen, into that quarter.
         let zoomed = |_: f64| (2.0, [0.0, 0.0]);
         let keys = camera_keys(&env, &g, 16.0 / 9.0, 0, 100, &zoomed);
         let eye2 = [keys[0][1], keys[0][2], keys[0][3]];
@@ -1973,10 +2581,64 @@ mod tests {
         let d2 = dot(sub(eye2, target2), sub(eye2, target2)).sqrt();
         assert!((d2 - distance / 2.0).abs() < 1e-3, "{d2} vs {distance}");
         let quarter = g.screen.point([0.25, 0.25]);
+        let expected = sub(quarter, mul(sub(g.screen.center, target), 0.5));
         assert!(
-            dot(sub(target2, quarter), sub(target2, quarter)) < 1e-6,
-            "{target2:?} {quarter:?}"
+            dot(sub(target2, expected), sub(target2, expected)) < 1e-6,
+            "{target2:?} {expected:?}"
         );
+    }
+
+    #[test]
+    fn a_device_rests_on_what_holds_it() {
+        for kind in [DeviceKind::Card, DeviceKind::Phone, DeviceKind::Tablet] {
+            let mut env = Environment::default();
+            env.set_device(kind);
+            env.place.turn = 25.0;
+            env.place.roll = 12.0;
+            // On a stand: upright (no roll), its lowest point on the base, the stand on the floor.
+            env.place.rest = Rest::Stand;
+            let g = geometry(&env, 0.46);
+            let stand = &g.parts[g.framed[1]..];
+            let floor = stand.iter().map(Part::lowest).fold(f32::MAX, f32::min);
+            assert!(floor.abs() < 1e-3, "{kind:?} stand at {floor}");
+            let device = g.parts[0].lowest();
+            let base_top = 6.0 * units_per_metre(kind) / 1000.0;
+            assert!((device - base_top).abs() < 2e-3, "{kind:?} rests at {device}");
+            assert!(g.parts[0].axes[0][1].abs() < 1e-4, "{kind:?} stands level");
+            // Lying down: on the floor, face up.
+            env.place.rest = Rest::Table;
+            let g = geometry(&env, 0.46);
+            let low = g.parts.iter().map(Part::lowest).fold(f32::MAX, f32::min);
+            assert!(low.abs() < 1e-4, "{kind:?} lies at {low}");
+            assert!(g.screen.normal()[1] > 0.99, "{kind:?} faces up");
+            assert_eq!(g.framed, vec![0]);
+        }
+    }
+
+    #[test]
+    fn a_phone_is_an_iphone() {
+        let mut env = Environment::default();
+        env.set_device(DeviceKind::Phone);
+        env.place.rest = Rest::Float;
+        env.place.turn = 0.0;
+        env.place.tilt = 0.0;
+        let g = geometry(&env, 1320.0 / 2868.0);
+        // Frame, face, back, camera plateau, three lenses, five buttons.
+        assert_eq!(g.parts.len(), 12);
+        let island = g.screen.island.expect("an island");
+        assert!(island[0].abs() < 1e-6 && island[1] > 0.45, "{island:?}");
+        // The screen sits on the face glass, in front of the frame.
+        assert_eq!(g.screen.part, 1);
+        assert!(g.screen.center[2] > g.parts[0].center[2] + g.parts[0].half[2]);
+        // Lying on its back it rocks onto its camera: the top is raised.
+        env.place.rest = Rest::Table;
+        let g = geometry(&env, 1320.0 / 2868.0);
+        assert!(g.screen.y[1] > 0.005, "{:?}", g.screen.y);
+        // Sideways, the island is at the left.
+        env.place.rest = Rest::Float;
+        let g = geometry(&env, 2868.0 / 1320.0);
+        let island = g.screen.island.unwrap();
+        assert!(island[0] < -0.9 && island[2] < island[3], "{island:?}");
     }
 
     #[test]

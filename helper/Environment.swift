@@ -37,6 +37,10 @@ extension ExportPlan {
       var color: [Float]
       var rough: Float
       var metal: Float
+      /// Casts shadows and darkens what is near it.
+      var casts: Bool?
+      /// A clear coat (glass) over the colour, 0–1.
+      var coat: Float?
     }
     struct Screen: Decodable {
       var part: Int
@@ -46,6 +50,9 @@ extension ExportPlan {
       var half: [Float]
       var radius: Float
       var gloss: Float
+      /// A phone's Dynamic Island: centre x, y, half width, half height (along the screen's x
+      /// and y, world units) and corner radius.
+      var island: [Float]?
     }
     struct Light: Decodable {
       var key: [Float], keyColor: [Float]
@@ -63,6 +70,12 @@ extension ExportPlan {
       var grid: Float
       var gridColor: [Float]
       var fog: Float
+      /// 0 plain, 1 concrete, 2 wood, 3 tile.
+      var surface: Int?
+      var hills: Float?
+      var sun: Float?
+      /// World units in a metre.
+      var metres: Float?
     }
     struct Particles: Decodable {
       var count: Int
@@ -232,6 +245,7 @@ final class EnvironmentRenderer: @unchecked Sendable {
 
   // The layout `environmentShader` reads: float4s, then six for each part from `partsAt`.
   static let partsAt = 32
+  static let maxParts = 16
 
   private func uniforms(ms: Double, levels: Int) -> [SIMD4<Float>] {
     let s = scene
@@ -246,7 +260,7 @@ final class EnvironmentRenderer: @unchecked Sendable {
     let tanHalf = tan(cam.fov.clamped(8, 100) / 2 * .pi / 180)
     let sx = v(s.screen.x), sy = v(s.screen.y)
     let normal = simd_normalize(simd_cross(sx, sy))
-    let parts = s.parts.prefix(6)
+    let parts = s.parts.prefix(Self.maxParts)
     var u = [SIMD4<Float>](repeating: .zero, count: Self.partsAt + parts.count * 6)
     u[0] = f4(cam.eye, tanHalf)
     u[1] = f4(forward, Float(width) / Float(height))
@@ -271,7 +285,14 @@ final class EnvironmentRenderer: @unchecked Sendable {
     u[20] = f4(v(s.particles.color), Float(min(400, s.particles.count)))
     u[21] = f4(v(s.particles.center), s.particles.size)
     u[22] = f4(v(s.particles.half), s.world.rough)
-    u[23] = SIMD4(Float(s.screen.part), Float(pictureW), Float(pictureH), 0)
+    u[23] = SIMD4(Float(s.screen.part), Float(pictureW), Float(pictureH), Float(s.world.surface ?? 0))
+    if let island = s.screen.island, island.count >= 5 {
+      u[24] = SIMD4(island[0], island[1], island[2], island[3])
+      u[25].x = island[4]
+    }
+    u[25].y = s.world.hills ?? 0
+    u[25].z = s.world.sun ?? 0
+    u[25].w = max(0.1, s.world.metres ?? 5)
     for (i, part) in parts.enumerated() {
       let b = Self.partsAt + i * 6
       let axes = part.axes.count == 3 ? part.axes : [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
@@ -279,8 +300,8 @@ final class EnvironmentRenderer: @unchecked Sendable {
       u[b + 1] = f4(v(axes[0]), part.bevel)
       u[b + 2] = f4(v(axes[1]), part.rough)
       u[b + 3] = f4(v(axes[2]), part.metal)
-      u[b + 4] = f4(v(part.half), 0)
-      u[b + 5] = f4(v(part.color), 0)
+      u[b + 4] = f4(v(part.half), (part.casts ?? true) ? 1 : 0)
+      u[b + 5] = f4(v(part.color), part.coat ?? 0)
     }
     return u
   }
@@ -341,15 +362,17 @@ final class EnvironmentGPU: @unchecked Sendable {
   }
 }
 
-// The pass. World units: the screen is 1 tall, y up, the floor at y = 0.
+// The pass. World units: the screen is 1 tall, y up, the floor at y = 0 and running to the
+// horizon. `u[25].w` world units make a metre, which sizes the floor's pattern and the haze.
 private let environmentShader = """
 #include <metal_stdlib>
 using namespace metal;
 
 constant int PARTS = 32;
-constant float FAR = 60.0;
+constant float FAR = 400.0;
+constant float PI = 3.14159265;
 
-struct Part { float3 c, ax, ay, az, h, col; float r, bevel, rough, metal; };
+struct Part { float3 c, ax, ay, az, h, col; float r, bevel, rough, metal, casts, coat; };
 
 static Part getPart(constant float4 *u, int i) {
   int b = PARTS + i * 6;
@@ -358,8 +381,8 @@ static Part getPart(constant float4 *u, int i) {
   p.ax = u[b + 1].xyz; p.bevel = u[b + 1].w;
   p.ay = u[b + 2].xyz; p.rough = u[b + 2].w;
   p.az = u[b + 3].xyz; p.metal = u[b + 3].w;
-  p.h = u[b + 4].xyz;
-  p.col = u[b + 5].xyz;
+  p.h = u[b + 4].xyz; p.casts = u[b + 4].w;
+  p.col = u[b + 5].xyz; p.coat = u[b + 5].w;
   return p;
 }
 
@@ -372,17 +395,21 @@ static float3 toLocal(Part p, float3 w) {
 static float sdPart(Part p, float3 w) {
   float3 q = toLocal(p, w);
   float bevel = min(p.bevel, p.h.z * 0.95);
-  float r = max(p.r, bevel);
+  float r = max(min(p.r, min(p.h.x, p.h.y)), bevel);
   float2 q2 = abs(q.xy) - (p.h.xy - r);
   float d2 = length(max(q2, 0.0)) + min(max(q2.x, q2.y), 0.0) - (r - bevel);
   float2 e = float2(d2, abs(q.z) - (p.h.z - bevel));
   return min(max(e.x, e.y), 0.0) + length(max(e, 0.0)) - bevel;
 }
 
-static float sdScene(constant float4 *u, float3 w) {
+// The parts that shade others: the body and what holds it up.
+static float sdCasters(constant float4 *u, float3 w) {
   int n = int(u[6].w);
   float d = 1e5;
-  for (int i = 0; i < n; i++) d = min(d, sdPart(getPart(u, i), w));
+  for (int i = 0; i < n; i++) {
+    Part p = getPart(u, i);
+    if (p.casts > 0.5) d = min(d, sdPart(p, w));
+  }
   return d;
 }
 
@@ -407,13 +434,13 @@ static float trace(constant float4 *u, float3 ro, float3 rd, float tmax, thread 
   for (int i = 0; i < n; i++) {
     Part p = getPart(u, i);
     float t0, t1;
-    if (!slab(p, ro, rd, 0.01, t0, t1)) continue;
+    if (!slab(p, ro, rd, 0.004, t0, t1)) continue;
     float t = max(t0, 0.0);
     if (t >= best) continue;
     t1 = min(t1, best);
-    for (int s = 0; s < 96 && t < t1; s++) {
+    for (int s = 0; s < 128 && t < t1; s++) {
       float d = sdPart(p, ro + rd * t);
-      if (d < 0.00015 * max(1.0, t)) {
+      if (d < 0.00008 * max(1.0, t)) {
         best = t;
         hit = i;
         break;
@@ -425,25 +452,27 @@ static float trace(constant float4 *u, float3 ro, float3 rd, float tmax, thread 
 }
 
 static float3 partNormal(Part p, float3 w) {
-  const float e = 0.0004;
+  const float e = 0.00025;
   const float2 k = float2(1.0, -1.0);
   return normalize(k.xyy * sdPart(p, w + k.xyy * e) + k.yyx * sdPart(p, w + k.yyx * e) +
                    k.yxy * sdPart(p, w + k.yxy * e) + k.xxx * sdPart(p, w + k.xxx * e));
 }
 
+// Soft shadows from the sun's disc: `k` is sharper for a smaller sun.
 static float softShadow(constant float4 *u, float3 ro, float3 rd, float k) {
   int n = int(u[6].w);
   float res = 1.0;
   for (int i = 0; i < n; i++) {
     Part p = getPart(u, i);
+    if (p.casts < 0.5) continue;
     float t0, t1;
-    if (!slab(p, ro, rd, 0.4, t0, t1)) continue;
-    float t = max(t0, 0.004);
-    for (int s = 0; s < 48 && t < t1; s++) {
+    if (!slab(p, ro, rd, 0.3, t0, t1)) continue;
+    float t = max(t0, 0.002);
+    for (int s = 0; s < 56 && t < t1; s++) {
       float h = sdPart(p, ro + rd * t);
       res = min(res, k * h / t);
       if (res < 0.002) return 0.0;
-      t += clamp(h, 0.004, 0.12);
+      t += clamp(h, 0.002, 0.1);
     }
   }
   res = clamp(res, 0.0, 1.0);
@@ -454,24 +483,210 @@ static float occlusion(constant float4 *u, float3 p, float3 n, float scale) {
   float occ = 0.0, w = 1.0;
   for (int i = 1; i <= 5; i++) {
     float h = scale * float(i);
-    occ += max(0.0, h - sdScene(u, p + n * h)) * w;
+    occ += max(0.0, h - sdCasters(u, p + n * h)) * w;
     w *= 0.6;
   }
   return clamp(1.0 - occ / (scale * 2.2), 0.0, 1.0);
 }
 
-static float3 sky(constant float4 *u, float3 rd) {
-  return mix(u[13].xyz, u[12].xyz, smoothstep(-0.2, 0.75, rd.y));
+// MARK: noise
+
+static float hash11(float n) { return fract(sin(n * 12.9898) * 43758.5453); }
+static float hash21(float2 p) {
+  p = fract(p * float2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+static float noise1(float x) {
+  float i = floor(x), f = fract(x);
+  float s = f * f * (3.0 - 2.0 * f);
+  return mix(hash11(i), hash11(i + 1.0), s);
+}
+static float fbm1(float x) {
+  float v = 0.0, a = 0.5;
+  for (int i = 0; i < 5; i++) { v += a * noise1(x); x = x * 2.03 + 17.1; a *= 0.5; }
+  return v;
+}
+static float noise2(float2 p) {
+  float2 i = floor(p), f = fract(p);
+  float2 s = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i), b = hash21(i + float2(1, 0)), c = hash21(i + float2(0, 1)), d = hash21(i + float2(1, 1));
+  return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+// fBm that fades its octaves out where a pixel covers more than a cycle of them.
+static float fbm2(float2 p, float foot, int octaves) {
+  float v = 0.0, a = 0.5, f = 1.0, total = 0.0;
+  for (int i = 0; i < octaves; i++) {
+    float keep = 1.0 - smoothstep(0.25, 1.0, foot * f);
+    v += a * mix(0.5, noise2(p * f + float(i) * 7.31), keep);
+    total += a;
+    f *= 2.07;
+    a *= 0.5;
+  }
+  return v / total;
 }
 
-// What a shiny surface sees: the backdrop, and the lit floor below the horizon.
-static float3 surroundings(constant float4 *u, float3 r) {
-  float3 s = sky(u, r);
-  if (u[13].w > 0.5) {
-    float3 lit = u[14].xyz * (u[10].xyz + u[5].xyz * max(0.0, u[4].y));
-    s = mix(s, lit, smoothstep(0.02, -0.15, r.y));
+// MARK: the sky, the haze and the hills
+
+static float3 sunDir(constant float4 *u) { return u[4].xyz; }
+
+// Light reaching the floor far off: what the hills and the haze are lit by.
+static float3 farGround(constant float4 *u) {
+  return u[14].xyz * (u[10].xyz + u[5].xyz * max(0.0, sunDir(u).y)) * 0.85;
+}
+
+// The haze the floor fades into toward the horizon: the sky at the horizon, a touch of ground.
+static float3 haze(constant float4 *u) {
+  return mix(u[13].xyz, farGround(u), 0.1);
+}
+
+// The sky's own light in direction `rd` (above the horizon), with the sun's glow.
+static float3 skyGradient(constant float4 *u, float3 rd, bool sun) {
+  float3 top = u[12].xyz, horizon = u[13].xyz;
+  float y = max(rd.y, 0.0);
+  float3 col = mix(horizon, top, pow(y, 0.42));
+  col += horizon * 0.1 * exp(-y * 60.0);
+  if (sun) {
+    float amount = u[25].z;
+    if (amount > 0.001) {
+      float c = max(0.0, dot(rd, sunDir(u)));
+      float3 light = u[5].xyz;
+      col += light * amount * (0.35 * pow(c, 12.0) + 1.2 * pow(c, 300.0));
+      col += light * amount * 30.0 * smoothstep(0.99988, 0.99994, c);
+    }
   }
-  return s;
+  return col;
+}
+
+// Hills on the horizon, two ranges, the nearer darker: where the ray meets them, their colour.
+static bool hills(constant float4 *u, float3 rd, float pixelAngle, thread float3 &col) {
+  float amount = u[25].y;
+  if (amount <= 0.001 || u[13].w < 0.5 || rd.y < -0.001) return false;
+  float az = atan2(rd.x, rd.z);
+  float far = amount * (0.012 + 0.07 * pow(fbm1(az * 2.2 + 3.1), 1.5));
+  float near = amount * (0.004 + 0.04 * pow(fbm1(az * 4.3 + 11.3), 1.7));
+  float aa = max(pixelAngle, 1e-4);
+  float inFar = clamp((far - rd.y) / aa + 0.5, 0.0, 1.0);
+  float inNear = clamp((near - rd.y) / aa + 0.5, 0.0, 1.0);
+  if (inFar <= 0.0) return false;
+  float3 ground = farGround(u);
+  float3 h = haze(u);
+  // Their sunlit side a little brighter.
+  float lit = 0.9 + 0.2 * clamp(sin(az - atan2(sunDir(u).x, sunDir(u).z)), -1.0, 1.0);
+  // Far off, the air between tints them toward the sky's blue and lifts them.
+  float3 tint = mix(h, u[12].xyz, 0.35);
+  float3 farCol = mix(ground * lit * 0.8, tint, 0.62);
+  float3 nearCol = mix(ground * lit * 0.7, tint, 0.38);
+  float3 sky = skyGradient(u, rd, true);
+  col = mix(mix(sky, farCol, inFar), nearCol, inNear);
+  return true;
+}
+
+// The sky in direction `rd`; below the horizon in a void, a darker continuation.
+static float3 sky(constant float4 *u, float3 rd, float pixelAngle) {
+  if (rd.y < 0.0 && u[13].w < 0.5) {
+    return mix(u[13].xyz, u[12].xyz, pow(-rd.y, 0.55)) * 0.55;
+  }
+  float3 col;
+  if (hills(u, rd, pixelAngle, col)) return col;
+  return skyGradient(u, rd, true);
+}
+
+// What a reflection sees: the sky (its glow, not the disc, which the highlight draws) and the
+// lit floor fading into the haze.
+static float3 surroundings(constant float4 *u, float3 r) {
+  if (r.y >= 0.0 || u[13].w < 0.5) {
+    float3 col;
+    if (r.y >= 0.0 && hills(u, r, 0.01, col)) return col;
+    return r.y >= 0.0 ? skyGradient(u, r, false) : mix(u[13].xyz, u[12].xyz, pow(-r.y, 0.55)) * 0.55;
+  }
+  float3 floorLit = u[14].xyz * (u[10].xyz + u[5].xyz * max(0.0, sunDir(u).y));
+  return mix(haze(u), floorLit, smoothstep(0.0, 0.25, -r.y));
+}
+
+// MARK: the floor
+
+static float lineMask(float d, float width, float foot) {
+  float aa = max(foot, 1e-5);
+  float sharp = clamp((width + 0.5 * aa - d) / aa, 0.0, 1.0);
+  return mix(sharp, min(1.0, 2.0 * width / max(aa, 1e-5)), smoothstep(width, width * 8.0, aa)) ;
+}
+
+// The floor's colour and roughness at `xz` (world units) for a pixel `foot` wide.
+static float3 surface(constant float4 *u, float2 xz, float foot, thread float &rough) {
+  float3 base = u[14].xyz;
+  int kind = int(u[23].w + 0.5);
+  float m = u[25].w;
+  float2 x = xz / m;
+  float f = foot / m;
+  rough = clamp(u[22].w * 0.6 + 0.4, 0.05, 1.0);
+  if (kind == 1) {
+    // Concrete: broad stains, a mottle, and a fine grain.
+    float broad = fbm2(x * 0.35, f * 0.35, 3);
+    float mottle = fbm2(x * 3.0, f * 3.0, 4);
+    float grain = mix(0.5, noise2(x * 60.0), 1.0 - smoothstep(0.3, 1.0, f * 60.0));
+    float v = 0.9 + 0.22 * (broad - 0.5) + 0.12 * (mottle - 0.5) + 0.1 * (grain - 0.5);
+    rough = clamp(rough + 0.15 * (mottle - 0.5), 0.05, 1.0);
+    return base * v;
+  }
+  if (kind == 2) {
+    // Boards 14 cm wide running along z, 1.8 m long, staggered; grain along each board.
+    float w = 0.14, len = 1.8;
+    float px = x.x / w;
+    float idx = floor(px);
+    float off = hash11(idx * 3.7 + 1.0) * len;
+    float pz = (x.y + off) / len;
+    float jdx = floor(pz);
+    float tone = 0.78 + 0.4 * hash21(float2(idx, jdx));
+    float grainFade = 1.0 - smoothstep(0.3, 1.0, f * 90.0);
+    float streak = noise2(float2(x.x * 90.0, x.y * 1.5 + idx * 13.0));
+    float ring = 0.5 + 0.5 * sin((x.x * 140.0 + 6.0 * noise2(float2(x.x * 12.0, x.y * 0.8 + idx))) );
+    float grain = mix(0.5, 0.6 * streak + 0.4 * ring, grainFade);
+    float side = lineMask(min(fract(px), 1.0 - fract(px)) * w, 0.0012, f);
+    float end = lineMask(min(fract(pz), 1.0 - fract(pz)) * len, 0.001, f);
+    float gap = max(side, end);
+    rough = clamp(rough + 0.1 * (grain - 0.5), 0.05, 1.0);
+    return base * tone * (0.82 + 0.36 * grain) * (1.0 - 0.75 * gap);
+  }
+  if (kind == 3) {
+    // 60 cm tiles with 3 mm grout.
+    float t = 0.6;
+    float2 cell = x / t;
+    float2 id = floor(cell);
+    float2 fr = fract(cell);
+    float d = min(min(fr.x, 1.0 - fr.x), min(fr.y, 1.0 - fr.y)) * t;
+    float grout = lineMask(d, 0.0015, f);
+    float tone = 0.92 + 0.12 * hash21(id);
+    float speck = mix(0.5, fbm2(x * 9.0, f * 9.0, 3), 1.0);
+    rough = mix(clamp(u[22].w * 0.5 + 0.15, 0.05, 1.0), 0.9, grout);
+    return mix(base * tone * (0.94 + 0.12 * speck), base * 0.62, grout);
+  }
+  return base;
+}
+
+// MARK: light
+
+static float ggx(float noh, float a) {
+  float a2 = a * a;
+  float d = noh * noh * (a2 - 1.0) + 1.0;
+  return a2 / (PI * d * d);
+}
+static float smith(float nov, float nol, float rough) {
+  float k = (rough + 1.0) * (rough + 1.0) / 8.0;
+  return (nov / (nov * (1.0 - k) + k)) * (nol / (nol * (1.0 - k) + k));
+}
+static float3 schlick(float c, float3 f0) { return f0 + (1.0 - f0) * pow(1.0 - c, 5.0); }
+
+// One directional light on a surface: diffuse plus a GGX highlight.
+static float3 direct(float3 n, float3 v, float3 l, float3 color, float3 diffuse, float3 f0, float rough) {
+  float nol = dot(n, l);
+  if (nol <= 0.0) return float3(0.0);
+  float nov = max(dot(n, v), 1e-3);
+  float3 h = normalize(l + v);
+  float a = max(rough * rough, 0.0025);
+  float3 f = schlick(max(0.0, dot(h, v)), f0);
+  float3 spec = ggx(max(0.0, dot(n, h)), a) * smith(nov, nol, rough) * f / (4.0 * nov * nol + 1e-4);
+  return color * nol * (diffuse * (1.0 - f) + spec * PI);
 }
 
 static float2 screenLocal(constant float4 *u, float3 p) {
@@ -509,31 +724,38 @@ static float3 spill(constant float4 *u, texture2d<float> pic, float3 p, float3 n
   return glow * 1.8 * c * a * area / (3.14159 * d2 + area);
 }
 
+// A surface lit by the sun (with its shadow), the fill and rim lights, the sky above and the
+// ground's bounce below, reflecting its surroundings, under an optional clear coat.
 static float3 lit(constant float4 *u, texture2d<float> pic, float3 p, float3 n, float3 v,
-                  float3 albedo, float rough, float metal, bool shadows, float occ) {
+                  float3 albedo, float rough, float metal, float coat, bool shadows, float occ) {
   float3 diffuse = albedo * (1.0 - metal);
   float3 f0 = mix(float3(0.04), albedo, metal);
-  float shadow = shadows ? softShadow(u, p + n * 0.003, u[4].xyz, mix(26.0, 2.5, u[4].w)) : 1.0;
-  float power = exp2(11.0 * (1.0 - rough) + 1.0);
-  float3 dirs[3] = { u[4].xyz, u[6].xyz, u[8].xyz };
-  float3 colors[3] = { u[5].xyz * shadow, u[7].xyz, u[9].xyz };
-  float3 col = float3(0.0);
-  for (int i = 0; i < 3; i++) {
-    float ndl = max(0.0, dot(n, dirs[i]));
-    if (ndl <= 0.0) continue;
-    float3 h = normalize(dirs[i] + v);
-    float3 fres = f0 + (1.0 - f0) * pow(1.0 - max(0.0, dot(h, v)), 5.0);
-    float spec = pow(max(0.0, dot(n, h)), power) * (power + 8.0) / 25.0;
-    col += colors[i] * ndl * (diffuse + fres * spec * 0.35);
-  }
-  col += diffuse * mix(u[11].xyz, u[10].xyz, 0.5 + 0.5 * n.y) * occ;
-  float fv = pow(1.0 - max(0.0, dot(n, v)), 5.0);
-  float3 fr = f0 + (max(float3(1.0 - rough), f0) - f0) * fv;
-  col += surroundings(u, reflect(-v, n)) * fr * occ * (1.0 - rough * 0.6);
+  float3 sun = sunDir(u);
+  float soft = u[4].w;
+  float shadow = 1.0;
+  if (shadows && dot(n, sun) > 0.0) shadow = softShadow(u, p + n * 0.002, sun, mix(48.0, 5.0, soft));
+  float3 col = direct(n, v, sun, u[5].xyz * shadow, diffuse, f0, rough);
+  col += direct(n, v, u[6].xyz, u[7].xyz, diffuse, f0, max(rough, 0.3));
+  col += direct(n, v, u[8].xyz, u[9].xyz, diffuse, f0, max(rough, 0.25));
+  // The sky from above, the sunlit ground from below.
+  float3 bounce = u[14].xyz * (u[10].xyz * 0.5 + u[5].xyz * max(0.0, sun.y)) * 0.45;
+  float3 ambient = mix(bounce, u[10].xyz, 0.5 + 0.5 * n.y);
+  float nov = max(dot(n, v), 1e-3);
+  float3 fr = f0 + (max(float3(1.0 - rough), f0) - f0) * pow(1.0 - nov, 5.0);
+  col += diffuse * ambient * occ * (1.0 - fr * 0.5);
+  float3 r = reflect(-v, n);
+  float3 seen = mix(surroundings(u, r), ambient, smoothstep(0.15, 0.85, rough));
+  col += seen * fr * occ;
   col += (diffuse + f0) * spill(u, pic, p, n);
+  if (coat > 0.001) {
+    float fc = 0.04 + 0.96 * pow(1.0 - nov, 5.0);
+    float3 glint = direct(n, v, sun, u[5].xyz * shadow, float3(0.0), float3(0.04), 0.06);
+    col = col * (1.0 - fc * coat) + coat * (surroundings(u, r) * fc * occ + glint);
+  }
   return col;
 }
 
+// The picture on the screen, the Dynamic Island over it, under glass.
 static float3 screenColor(constant float4 *u, texture2d<float> pic, float3 p, float3 n, float3 v, float foot) {
   float cosv = max(0.0, dot(n, v));
   // Texels under one sample (a pixel holds `spp` of them), widened a little where the screen
@@ -541,19 +763,23 @@ static float3 screenColor(constant float4 *u, texture2d<float> pic, float3 p, fl
   float texels = u[23].z * foot / max(0.3, sqrt(cosv)) / sqrt(max(1.0, u[7].w));
   float lod = clamp(log2(max(texels, 1e-4)) - 0.25, 0.0, u[11].w);
   float3 c = picture(pic, screenUV(u, p), lod);
+  if (u[24].z > 0.0) {
+    float d = sdRect(screenLocal(u, p) - u[24].xy, u[24].zw, u[25].x);
+    float inside = clamp(0.5 - d / max(foot, 1e-5), 0.0, 1.0);
+    c = mix(c, float3(0.002), inside);
+  }
   float gloss = u[19].w;
-  float fres = gloss * (0.02 + 0.6 * pow(1.0 - cosv, 5.0));
-  float3 h = normalize(u[4].xyz + v);
-  float spec = pow(max(0.0, dot(n, h)), 900.0) * 6.0 * gloss;
-  return c * (1.0 - fres) + surroundings(u, reflect(-v, n)) * fres + u[5].xyz * spec;
+  float fres = gloss * (0.04 + 0.96 * pow(1.0 - cosv, 5.0));
+  float3 glint = direct(n, v, sunDir(u), u[5].xyz, float3(0.0), float3(0.04), 0.05) * gloss;
+  return c * (1.0 - fres) + surroundings(u, reflect(-v, n)) * fres + glint;
 }
 
 static float3 shadeDevice(constant float4 *u, texture2d<float> pic, int i, float3 p, float3 rd, float foot, bool full) {
   Part part = getPart(u, i);
   float3 n = partNormal(part, p);
   float3 v = -rd;
-  float occ = full ? occlusion(u, p + n * 0.001, n, 0.025) : 1.0;
-  float3 col = lit(u, pic, p, n, v, part.col, part.rough, part.metal, full, occ);
+  float occ = full ? occlusion(u, p + n * 0.001, n, 0.012) : 1.0;
+  float3 col = lit(u, pic, p, n, v, part.col, part.rough, part.metal, part.coat, full, occ);
   if (i == int(u[23].x) && dot(n, u[19].xyz) > 0.4) {
     float sd = sdRect(screenLocal(u, p), float2(u[17].w, u[18].w), u[16].w);
     float cover = clamp(0.5 - sd / max(foot, 1e-5), 0.0, 1.0);
@@ -562,48 +788,38 @@ static float3 shadeDevice(constant float4 *u, texture2d<float> pic, int i, float
   return col;
 }
 
-static float lines(float2 xz, float foot, float spacing, float width) {
+static float gridLines(float2 xz, float foot, float spacing, float width) {
   float2 f = abs(fract(xz / spacing + 0.5) - 0.5) * spacing;
-  float d = min(f.x, f.y);
-  float aa = max(foot, 1e-4);
-  float sharp = clamp((width + 0.5 * aa - d) / aa, 0.0, 1.0);
-  // Far away a line is thinner than a pixel: its share of the pixel instead.
-  return mix(sharp, min(1.0, 4.0 * width / spacing), smoothstep(width, spacing * 0.5, aa));
+  return lineMask(min(f.x, f.y), width, foot);
 }
 
 static float3 shadeFloor(constant float4 *u, texture2d<float> pic, float3 p, float3 rd, float t, float foot) {
   float3 n = float3(0.0, 1.0, 0.0);
   float3 v = -rd;
-  float3 albedo = u[14].xyz;
+  float rough;
+  float3 albedo = surface(u, p.xz, foot, rough);
   float3 glow = float3(0.0);
   float grid = u[15].w;
   if (grid > 0.001) {
-    float g = max(lines(p.xz, foot, 0.25, 0.0025) * 0.6, lines(p.xz, foot, 1.0, 0.004));
-    g *= grid * (1.0 - smoothstep(5.0, 22.0, t));
-    albedo = mix(albedo, u[15].xyz, g * 0.6);
-    glow = u[15].xyz * g * 0.55;
+    float g = max(gridLines(p.xz, foot, 0.25, 0.0025) * 0.6, gridLines(p.xz, foot, 1.0, 0.004));
+    albedo = mix(albedo, u[15].xyz, g * grid * 0.6);
+    glow = u[15].xyz * g * grid * 0.55;
   }
-  float rough = u[22].w;
-  float occ = occlusion(u, p, n, 0.07);
-  float3 col = lit(u, pic, p, n, v, albedo, 0.9, 0.0, true, occ) + glow;
+  bool near = t < 30.0;
+  float occ = near ? occlusion(u, p, n, 0.05) : 1.0;
+  float3 col = lit(u, pic, p, n, v, albedo, rough, 0.0, 0.0, near, occ) + glow;
   float reflect = u[14].w;
-  if (reflect > 0.001) {
-    float k = reflect * mix(0.55, 1.0, pow(1.0 - max(0.0, v.y), 3.0));
+  if (reflect > 0.001 && near) {
+    float k = reflect * mix(0.35, 1.0, pow(1.0 - max(0.0, v.y), 3.0));
     float3 r = float3(rd.x, -rd.y, rd.z);
     int hit;
     float tr = trace(u, p + n * 0.001, r, 30.0, hit);
     if (hit >= 0) {
       float3 seen = shadeDevice(u, pic, hit, p + r * tr, r, foot * (t + tr) / max(t, 1e-3), false);
       col = mix(col, seen, k * exp(-tr * (0.4 + rough * 6.0)));
-    } else {
-      col = mix(col, sky(u, r) * occ, k * 0.4 * (1.0 - rough * 0.5));
     }
   }
   return col;
-}
-
-static float3 hash3(float n) {
-  return fract(sin(float3(n, n + 1.31, n + 2.77)) * float3(43758.5453, 22578.1459, 19642.349));
 }
 
 static float3 particles(constant float4 *u, float3 ro, float3 rd, float depth, float pixelAngle) {
@@ -612,7 +828,7 @@ static float3 particles(constant float4 *u, float3 ro, float3 rd, float depth, f
   float time = u[8].w;
   float acc = 0.0;
   for (int i = 0; i < count; i++) {
-    float3 h = hash3(float(i) * 7.13 + 1.7);
+    float3 h = fract(sin(float3(i * 7.13 + 1.7, i * 7.13 + 3.01, i * 7.13 + 4.47)) * float3(43758.5453, 22578.1459, 19642.349));
     float3 pos = u[21].xyz + u[22].xyz * (h * 2.0 - 1.0);
     pos += float3(sin(time * 0.23 + h.y * 6.283), sin(time * 0.31 + h.z * 6.283), cos(time * 0.19 + h.x * 6.283)) * 0.07;
     float tp = dot(pos - ro, rd);
@@ -629,27 +845,38 @@ static float3 particles(constant float4 *u, float3 ro, float3 rd, float depth, f
 
 static float3 radiance(constant float4 *u, texture2d<float> pic, float3 ro, float3 rd, float pixelAngle, thread float &depth) {
   bool floorOn = u[13].w > 0.5;
-  float tFloor = (floorOn && rd.y < -1e-5) ? -ro.y / rd.y : FAR;
+  float tFloor = (floorOn && rd.y < -1e-6) ? -ro.y / rd.y : 1e9;
   int hit;
-  float t = trace(u, ro, rd, min(tFloor, FAR), hit);
+  float t = trace(u, ro, rd, min(tFloor, 60.0), hit);
   float3 col;
   if (hit >= 0) {
     depth = t;
     col = shadeDevice(u, pic, hit, ro + rd * t, rd, t * pixelAngle, true);
-  } else if (tFloor < FAR) {
-    depth = tFloor;
-    col = shadeFloor(u, pic, ro + rd * tFloor, rd, tFloor, tFloor * pixelAngle / max(0.05, -rd.y));
-    col = mix(col, sky(u, rd), smoothstep(8.0, 40.0, tFloor));
+  } else if (tFloor < 1e8) {
+    depth = min(tFloor, FAR);
+    float3 p = ro + rd * tFloor;
+    // A pixel's footprint grows as the floor turns away toward the horizon.
+    float foot = tFloor * pixelAngle / max(0.004, -rd.y);
+    col = shadeFloor(u, pic, p, rd, tFloor, foot);
+    // The air between: the floor fades into the haze with distance, all of it by the horizon.
+    float metres = tFloor / u[25].w;
+    float fog = u[12].w;
+    float beta = 0.00012 + 0.006 * fog * fog;
+    float air = 1.0 - exp(-metres * beta);
+    // Where its pattern is finer than a pixel and the haze has taken most of it, it's the haze.
+    col = mix(col, haze(u), clamp(air, 0.0, 1.0));
   } else {
     depth = FAR;
-    col = sky(u, rd);
-  }
-  float fog = u[12].w;
-  if (fog > 0.0) {
-    float beyond = clamp(depth - u[10].w * 0.85, 0.0, 12.0);
-    col = mix(col, mix(u[13].xyz, u[12].xyz, 0.35), 1.0 - exp(-fog * beyond * 0.35));
+    col = sky(u, rd, pixelAngle);
   }
   return col + particles(u, ro, rd, depth, pixelAngle);
+}
+
+// Highlights roll off instead of clipping; everything up to 0.8 is left as it is, so the
+// picture on the screen keeps its colours.
+static float3 shoulder(float3 c) {
+  float3 over = max(c - 0.8, 0.0);
+  return min(c, 0.8) + 0.2 * (1.0 - exp(-over / 0.2));
 }
 
 kernel void environment(texture2d<float, access::sample> pic [[texture(0)]],
@@ -673,13 +900,15 @@ kernel void environment(texture2d<float, access::sample> pic [[texture(0)]],
     float y = (2.0 * (float(gid.y) + j.y) / H - 1.0) * tanHalf;
     float3 rd = normalize(fwd + right * x + up * y);
     float d;
-    acc += radiance(u, pic, eye, rd, pixelAngle, d);
+    acc += shoulder(max(radiance(u, pic, eye, rd, pixelAngle, d) * u[9].w, 0.0));
     depth += d;
   }
-  float3 col = max(acc / float(spp), 0.0) * u[9].w;
+  float3 col = acc / float(spp);
   depth /= float(spp);
   float focus = u[10].w;
-  float coc = clamp(abs(depth - focus) / max(depth, 1e-3) * 2.2, 0.0, 1.0);
+  // Behind the subject the blur levels off, as a real lens's does, so the horizon stays a
+  // horizon; in front of it, it grows.
+  float coc = depth > focus ? min(0.45, (1.0 - focus / depth) * 1.1) : clamp((focus / max(depth, 1e-3) - 1.0) * 1.6, 0.0, 1.0);
   color.write(float4(col, 1.0), gid);
   blur.write(float4(coc, coc, coc, 1.0), gid);
 }

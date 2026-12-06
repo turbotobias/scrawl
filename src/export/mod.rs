@@ -521,7 +521,9 @@ pub fn build(
         .map(|doc| doc.settings.environment)
         .filter(|env| env.on);
     let (width, height) = match studio {
-        Some(doc) if environment.is_some() => doc.settings.output.size(crop_px.0, crop_px.1),
+        Some(doc) if environment.is_some() => {
+            doc.settings.output.scene_size(crop_px.0, crop_px.1)
+        }
         Some(doc) => {
             doc.settings
                 .output

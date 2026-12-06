@@ -237,7 +237,10 @@ final class PlanRenderer: @unchecked Sendable {
   func picture(_ source: CIImage, sourceW: Double, sourceH: Double, ms: Double) -> CIImage {
     let rect = cameraRect(at: ms)
     let view = view(sourceW: sourceW, sourceH: sourceH, ms: ms)
-    let ciInset = CGRect(x: inset.minX, y: height - inset.maxY, width: inset.width, height: inset.height)
+    // With an environment the picture is the screen's texture on its own: its canvas is the
+    // inset, not the output (the ink drawn over it is that size too).
+    let canvasH = environment == nil ? height : inset.height
+    let ciInset = CGRect(x: inset.minX, y: canvasH - inset.maxY, width: inset.width, height: inset.height)
     // Core Image has y up: the rectangle's bottom edge is `sh - y1`.
     var image = source
       .transformed(by: CGAffineTransform(translationX: -source.extent.minX - view.originX, y: -source.extent.minY - (sourceH - rect[3] * sourceH)))

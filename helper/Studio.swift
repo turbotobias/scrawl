@@ -1090,7 +1090,7 @@ struct StudioInspector: View {
   private var video: some View {
     section("Video") {
       Picker("Shape", selection: $model.settings.output.aspect) {
-        Text("Original").tag("source")
+        Text(model.environmentOn ? "Scene" : "Original").tag("source")
         Text("16:9").tag("wide")
         Text("9:16").tag("vertical")
         Text("1:1").tag("square")

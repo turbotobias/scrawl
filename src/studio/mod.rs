@@ -150,6 +150,16 @@ impl Output {
         }
     }
 
+    /// Output size for a 3D scene: the recording's own shape leaves no room for the world
+    /// around a device (a phone's would be a tall strip), so "the original" is 16:9 there.
+    pub fn scene_size(&self, crop_w: f32, crop_h: f32) -> (u32, u32) {
+        let mut wide = *self;
+        if wide.aspect == Aspect::Source {
+            wide.aspect = Aspect::Wide;
+        }
+        wide.size(crop_w, crop_h)
+    }
+
     /// Output size for a crop of `crop_w × crop_h` pixels; both even.
     pub fn size(&self, crop_w: f32, crop_h: f32) -> (u32, u32) {
         let short = f64::from(self.short_edge.clamp(360, 4320));
