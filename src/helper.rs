@@ -66,6 +66,54 @@ pub fn describe_environment(input: &serde_json::Value) -> Result<serde_json::Val
     out.changes.context("The model gave no changes")
 }
 
+/// Renders Studio's sound to `out` (a WAV as long as the video); with `analyze`, also reads its
+/// music the way `analyze_song` reads a song, to compare with a reference.
+pub fn render_sound(
+    plan: &crate::studio::music::SoundPlan,
+    out: &Path,
+    analyze: bool,
+) -> Result<Option<crate::studio::music::Analysis>> {
+    #[derive(Deserialize)]
+    struct Out {
+        analysis: Option<crate::studio::music::Analysis>,
+    }
+    let path = std::env::temp_dir().join(format!("scrawl-sound-{}.json", crate::make_bundle_id()));
+    std::fs::write(&path, serde_json::to_vec(plan)?)?;
+    let mut args = vec![os("sound"), path.as_os_str(), os("--out"), out.as_os_str()];
+    if analyze {
+        args.push(os("--analyze"));
+    }
+    let result: Result<Out> = run_json(&args, Duration::from_secs(600));
+    let _ = std::fs::remove_file(&path);
+    Ok(result?.analysis)
+}
+
+/// What a song is like (tempo, key, chords, groove, energy, tone), for making music like it.
+pub fn analyze_song(song: &Path) -> Result<crate::studio::music::Analysis> {
+    run_json(
+        &[os("analyze-song"), song.as_os_str()],
+        Duration::from_secs(300),
+    )
+}
+
+/// A song split into parts (drums, harmonic, bass, center, sides) as WAVs in `out_dir`.
+pub fn split_audio(song: &Path, out_dir: &Path) -> Result<Vec<PathBuf>> {
+    #[derive(Deserialize)]
+    struct Out {
+        files: Vec<PathBuf>,
+    }
+    let out: Out = run_json(
+        &[
+            os("split-audio"),
+            song.as_os_str(),
+            os("--out-dir"),
+            out_dir.as_os_str(),
+        ],
+        Duration::from_secs(600),
+    )?;
+    Ok(out.files)
+}
+
 pub fn path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("SCRAWL_HELPER") {
         return Ok(PathBuf::from(path));

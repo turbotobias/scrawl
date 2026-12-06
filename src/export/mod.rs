@@ -393,6 +393,108 @@ pub struct Built {
     pub camera_moves: bool,
     /// The zooms a Studio plan uses, as its timeline shows them.
     pub zooms: Vec<crate::studio::Placed>,
+    /// Studio's sound, when on: the plan's audio is its render (`render_sound`).
+    pub sound: Option<crate::studio::music::SoundPlan>,
+}
+
+/// The music and sounds Studio writes for this video, when its sound is on (or a sound was
+/// laid on the timeline).
+fn sound_plan(
+    source: &Source,
+    bundle: &ScrawlBundle,
+    doc: &crate::studio::Doc,
+    zooms: &[crate::studio::Placed],
+    (start_ms, end_ms): (u64, u64),
+) -> Option<crate::studio::music::SoundPlan> {
+    use crate::studio::music::{Event, Input, compose};
+    let sound = &doc.settings.sound;
+    if !sound.on && doc.sounds.is_empty() {
+        return None;
+    }
+    let offset = bundle.video_offset_ms;
+    let video = |t: u64| t.checked_sub(offset);
+    let events = bundle
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            InteractionEvent::Click { t, .. } => Some((*t, Event::Click)),
+            InteractionEvent::Key { t, .. } => Some((*t, Event::Key)),
+            InteractionEvent::Drag { t, .. } => Some((*t, Event::Drag)),
+            InteractionEvent::Scroll { t, .. } => Some((*t, Event::Scroll)),
+            _ => None,
+        })
+        .filter_map(|(t, e)| video(t).map(|t| (t, e)))
+        .collect();
+    let strokes = bundle
+        .strokes
+        .iter()
+        .filter_map(|s| Some((video(s.t0)?, video(s.t1.max(s.t0))?)))
+        .collect();
+    let speech = bundle
+        .transcript
+        .segments
+        .iter()
+        .filter(|s| !s.text.trim().is_empty())
+        .filter_map(|s| Some((s.t0.saturating_sub(offset), video(s.t1)?)))
+        .collect();
+    let input = Input {
+        sound,
+        length_ms: source.probe.duration_ms,
+        start_ms,
+        end_ms,
+        zooms: zooms.iter().map(|p| (p.zoom.start, p.zoom.end)).collect(),
+        events,
+        strokes,
+        speech,
+        move_ms: (f64::from(doc.settings.smoothness.clamp(0.1, 4.0)) * 1_000.0) as u64,
+        reference: doc.reference.as_ref().map(|r| &r.analysis),
+        clips: &doc.sounds,
+        voice: source.audio.clone(),
+    };
+    Some(compose(&input))
+}
+
+/// Renders `plan` to its mix (`SoundPlan::mix_path`) unless it already is; returns the analysis
+/// of its music when `analyze`.
+pub fn render_sound(
+    plan: &crate::studio::music::SoundPlan,
+    analyze: bool,
+) -> Result<Option<crate::studio::music::Analysis>> {
+    let out = plan.mix_path();
+    if out.is_file() && !analyze {
+        return Ok(None);
+    }
+    let dir = out.parent().context("No folder for the sound")?;
+    std::fs::create_dir_all(dir)?;
+    // Its own partial file: the editor and an export may render the same plan at once.
+    let partial = out.with_extension(format!("{}.partial", crate::make_bundle_id()));
+    let analysis = crate::helper::render_sound(plan, &partial, analyze)?;
+    std::fs::rename(&partial, &out)?;
+    // Keep the last few renders (the preview's and the export's), not every slider step's.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .filter(|(_, p)| p.extension().is_some_and(|x| x == "wav"))
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        // Partial files a render left when it was stopped.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let stale = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 900));
+                if stale && e.file_name().to_string_lossy().contains(".partial") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        for (_, path) in files.into_iter().skip(24) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    Ok(analysis)
 }
 
 /// Decides the whole picture for `source` with `options`, writing to `out`.
@@ -558,8 +660,10 @@ pub fn build(
         clicks: options.clicks,
     };
     let ink = ink::plan(bundle, video_px, layers);
-    let (audio, audio_start, audio_length) = match &source.audio {
-        Some((path, start, length)) => {
+    let sound = studio.and_then(|doc| sound_plan(source, bundle, doc, &zooms, (start_ms, end_ms)));
+    let (audio, audio_start, audio_length) = match (&sound, &source.audio) {
+        (Some(sound), _) => (Some(sound.mix_path()), start_ms, end_ms - start_ms),
+        (None, Some((path, start, length))) => {
             let kept = (*length).min(end_ms).saturating_sub(start_ms);
             if kept > 0 {
                 (Some(path.clone()), start + start_ms, kept)
@@ -567,7 +671,7 @@ pub fn build(
                 (None, 0, 0)
             }
         }
-        None => (None, 0, 0),
+        (None, None) => (None, 0, 0),
     };
     let environment = environment.zip(environment_picture).map(|(env, picture)| {
         crate::studio::environment::plan(
@@ -603,6 +707,7 @@ pub fn build(
         crop,
         camera_moves,
         zooms,
+        sound,
     })
 }
 
@@ -621,6 +726,10 @@ pub fn export(
     }
     let partial = out.with_extension("partial.mp4");
     let built = build(&source, bundle, options, &partial)?;
+    if let Some(sound) = &built.sound {
+        progress(0.0);
+        render_sound(sound, false).context("Could not render the sound")?;
+    }
     let plan_path =
         std::env::temp_dir().join(format!("scrawl-export-{}.json", crate::make_bundle_id()));
     std::fs::write(&plan_path, serde_json::to_vec(&built.plan)?)?;

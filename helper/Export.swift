@@ -736,6 +736,10 @@ enum Exporter {
     if let audio = plan.audio, plan.audioLengthMs > 0 {
       let source = AVURLAsset(url: URL(filePath: audio))
       if let track = try await source.loadTracks(withMediaType: .audio).first {
+        // Stereo when the source is (Studio's sound mix), mono for a recorded voice.
+        let described = try? await track.load(.formatDescriptions).first
+        let sourceChannels = described.flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mChannelsPerFrame } ?? 1
+        let channels = sourceChannels >= 2 ? 2 : 1
         let composition = AVMutableComposition()
         if let slot = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
           try slot.insertTimeRange(CMTimeRange(start: cm(plan.audioStartMs), duration: cm(plan.audioLengthMs)), of: track, at: .zero)
@@ -743,7 +747,7 @@ enum Exporter {
           let output = AVAssetReaderAudioMixOutput(audioTracks: composition.tracks(withMediaType: .audio), audioSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: 48000,
-            AVNumberOfChannelsKey: 1,
+            AVNumberOfChannelsKey: channels,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsFloatKey: false,
             AVLinearPCMIsBigEndianKey: false,
@@ -753,8 +757,8 @@ enum Exporter {
           let input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVSampleRateKey: 48000,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 96000,
+            AVNumberOfChannelsKey: channels,
+            AVEncoderBitRateKey: channels == 2 ? 192_000 : 96000,
           ])
           input.expectsMediaDataInRealTime = false
           writer.add(input)

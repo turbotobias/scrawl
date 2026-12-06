@@ -941,6 +941,17 @@
       "note": "In Studio's Environment section; scrawl studio B --preset NAME | --describe TEXT | --still P.png [--at ms]. Saved presets live in studio-presets.json beside the config.",
       "docs": ["README.md#studio", "docs/export-and-retention.md"]
     },
+    {
+      "id": "studio-sound",
+      "group": "export",
+      "name": "Studio sound",
+      "says": "Scores the video: music in ten styles arranged on its moments (builds, drops, breaks, a melody that keeps clear of speech), effects on clicks, typing, zooms and drawing, the voice cleaned, auto-tuned or restyled, ducked and mixed to a loudness; describe it in words, roll another take, make it like a song you choose (its tempo, key, chords and groove), and drop audio files on the timeline.",
+      "status": "experiment:studio",
+      "platforms": ["mac"],
+      "added": "2026-12-06",
+      "note": "In Studio's Sound section and the timeline's sound lane; scrawl studio B --sound STYLE | --sound-describe TEXT | --reference SONG | --mix OUT.wav; scrawl sound analyze SONG | split SONG. Saved presets live in studio-sound-presets.json beside the config.",
+      "docs": ["README.md#studio", "docs/export-and-retention.md"]
+    },
 
     {
       "id": "mac-download",

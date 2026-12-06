@@ -20,9 +20,11 @@ pub mod cursor;
 pub mod describe;
 pub mod editor;
 pub mod environment;
+pub mod music;
 pub mod record;
+pub mod sound;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -189,6 +191,8 @@ pub struct Settings {
     pub background: Background,
     /// The world around the picture, in place of `background` while on.
     pub environment: environment::Environment,
+    /// Music, sound effects and the voice, mixed into the video's audio while on.
+    pub sound: sound::Sound,
     pub output: Output,
 }
 
@@ -206,6 +210,7 @@ impl Default for Settings {
             cursor: cursor::Style::default(),
             background: Background::default(),
             environment: environment::Environment::default(),
+            sound: sound::Sound::default(),
             output: Output::default(),
         }
     }
@@ -237,6 +242,12 @@ pub struct Doc {
     /// The part of the video kept, video-clock ms.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trim: Option<[u64; 2]>,
+    /// Audio files laid on the timeline.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<music::SoundClip>,
+    /// A song the music is made like.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference: Option<music::Reference>,
 }
 
 /// A zoom as the timeline shows it.
@@ -297,6 +308,41 @@ pub enum Op {
     /// The environment changed as `text` says.
     Describe {
         text: String,
+    },
+    /// A sound preset (a style, or the person's; `None`: the recording's own audio).
+    SoundPreset {
+        name: String,
+    },
+    SaveSoundPreset {
+        name: String,
+    },
+    DeleteSoundPreset {
+        name: String,
+    },
+    /// The sound changed as `text` says.
+    DescribeSound {
+        text: String,
+    },
+    /// A song to make the music like (read on its own thread); none: forget it.
+    Reference {
+        #[serde(default)]
+        path: Option<PathBuf>,
+    },
+    /// The take (of the next few) closest to the reference.
+    MatchReference,
+    /// An audio file laid on the timeline at `t`.
+    AddSound {
+        path: PathBuf,
+        t: u64,
+        #[serde(default)]
+        file_ms: u64,
+    },
+    EditSound {
+        index: usize,
+        clip: music::SoundClip,
+    },
+    RemoveSound {
+        index: usize,
     },
     ResetAll,
     Undo,
@@ -371,7 +417,54 @@ impl Doc {
             Op::Preset { .. }
             | Op::SavePreset { .. }
             | Op::DeletePreset { .. }
-            | Op::Describe { .. } => return false,
+            | Op::Describe { .. }
+            | Op::SoundPreset { .. }
+            | Op::SaveSoundPreset { .. }
+            | Op::DeleteSoundPreset { .. }
+            | Op::DescribeSound { .. }
+            | Op::Reference { .. }
+            | Op::MatchReference => return false,
+            Op::AddSound {
+                ref path,
+                t,
+                file_ms,
+            } => {
+                let name = path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.sounds.push(
+                    music::SoundClip {
+                        path: path.clone(),
+                        name,
+                        at_ms: t,
+                        file_ms,
+                        ..Default::default()
+                    }
+                    .clamped(duration_ms),
+                );
+            }
+            Op::EditSound { index, ref clip } => {
+                let Some(slot) = self.sounds.get_mut(index) else {
+                    return false;
+                };
+                let mut clip = music::SoundClip {
+                    path: slot.path.clone(),
+                    file_ms: slot.file_ms,
+                    ..clip.clone()
+                };
+                // A new speed: as long as the file now plays (unless it loops to a set length).
+                if !clip.looped && (clip.rate - slot.rate).abs() > 1e-3 {
+                    clip.length_ms = 0;
+                }
+                *slot = clip.clamped(duration_ms);
+            }
+            Op::RemoveSound { index } => {
+                if index >= self.sounds.len() {
+                    return false;
+                }
+                self.sounds.remove(index);
+            }
             Op::Zoom {
                 index,
                 start,
@@ -595,6 +688,37 @@ mod tests {
             |_| None,
         );
         assert_eq!(doc.trim, Some([1_000, 7_000]));
+    }
+
+    #[test]
+    fn sounds_laid_on_the_timeline_fit_the_video_and_their_file() {
+        let mut doc = Doc::default();
+        let add = Op::AddSound {
+            path: "/tmp/w.wav".into(),
+            t: 8_000,
+            file_ms: 3_000,
+        };
+        assert!(doc.apply(&add, &[], 10_000, |_| None));
+        assert_eq!(doc.sounds[0].length_ms, 2_000, "cut at the video's end");
+        assert_eq!(doc.sounds[0].name, "w");
+        let mut clip = doc.sounds[0].clone();
+        clip.at_ms = 1_000;
+        clip.rate = 2.0;
+        clip.path = "/elsewhere.wav".into();
+        assert!(doc.apply(&Op::EditSound { index: 0, clip }, &[], 10_000, |_| None));
+        assert_eq!(
+            doc.sounds[0].length_ms, 1_500,
+            "twice as fast, half as long"
+        );
+        assert_eq!(doc.sounds[0].path, std::path::PathBuf::from("/tmp/w.wav"));
+        let mut clip = doc.sounds[0].clone();
+        clip.looped = true;
+        clip.length_ms = 6_000;
+        doc.apply(&Op::EditSound { index: 0, clip }, &[], 10_000, |_| None);
+        assert_eq!(doc.sounds[0].length_ms, 6_000, "looped to fill");
+        assert!(!doc.apply(&Op::RemoveSound { index: 3 }, &[], 10_000, |_| None));
+        assert!(doc.apply(&Op::RemoveSound { index: 0 }, &[], 10_000, |_| None));
+        assert!(doc.sounds.is_empty());
     }
 
     #[test]

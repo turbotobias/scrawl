@@ -640,16 +640,81 @@ pub const PROPS: &[Prop] = &[
     num("finish.grain", 0.0, 1.0, "film grain"),
 ];
 
-fn at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+pub(crate) fn at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(value, |v, key| v.get(key))
 }
 
-fn at_mut<'a>(value: &'a mut Value, path: &str) -> Option<&'a mut Value> {
+pub(crate) fn at_mut<'a>(value: &'a mut Value, path: &str) -> Option<&'a mut Value> {
     path.split('.').try_fold(value, |v, key| v.get_mut(key))
 }
 
 /// A value for `kind` read from what a prompt or a model gave, or `None` when it doesn't fit.
-fn valid(kind: Kind, value: &Value) -> Option<Value> {
+/// Sets in `target` each of `props` that `changes` holds (nested, `{"light": {"key": 1.2}}`, or
+/// flat, `{"light.key": 1.2}`) and fits its kind. Returns the paths that changed.
+pub(crate) fn merge_props<T: Serialize + serde::de::DeserializeOwned>(
+    target: &mut T,
+    props: &[Prop],
+    changes: &Value,
+) -> Vec<&'static str> {
+    let Ok(mut value) = serde_json::to_value(&*target) else {
+        return Vec::new();
+    };
+    let mut changed = Vec::new();
+    for prop in props {
+        let given = changes.get(prop.path).or_else(|| at(changes, prop.path));
+        let Some(new) = given.and_then(|v| valid(prop.kind, v)) else {
+            continue;
+        };
+        if let Some(slot) = at_mut(&mut value, prop.path)
+            && *slot != new
+        {
+            *slot = new;
+            changed.push(prop.path);
+        }
+    }
+    if changed.is_empty() {
+        return changed;
+    }
+    match serde_json::from_value::<T>(value) {
+        Ok(merged) => *target = merged,
+        Err(_) => changed.clear(),
+    }
+    changed
+}
+
+/// `props` for the window and the on-device model: path, about, kind and range or choices.
+pub(crate) fn schema_of(props: &[Prop]) -> Value {
+    Value::Array(
+        props
+            .iter()
+            .map(|p| {
+                let mut o = Map::new();
+                o.insert("path".into(), p.path.into());
+                o.insert("about".into(), p.about.into());
+                match p.kind {
+                    Kind::Number { min, max } => {
+                        o.insert("kind".into(), "number".into());
+                        o.insert("min".into(), f64::from(min).into());
+                        o.insert("max".into(), f64::from(max).into());
+                    }
+                    Kind::Color => {
+                        o.insert("kind".into(), "color".into());
+                    }
+                    Kind::Toggle => {
+                        o.insert("kind".into(), "toggle".into());
+                    }
+                    Kind::Choice(choices) => {
+                        o.insert("kind".into(), "choice".into());
+                        o.insert("choices".into(), choices.to_vec().into());
+                    }
+                }
+                Value::Object(o)
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn valid(kind: Kind, value: &Value) -> Option<Value> {
     match kind {
         Kind::Number { min, max } => {
             let v = value
@@ -704,28 +769,9 @@ impl Environment {
     /// Takes what `changes` sets (an object shaped like `Environment`, any part of it), each
     /// value checked against `PROPS` and anything else ignored. Returns the paths changed.
     pub fn merge(&mut self, changes: &Value) -> Vec<&'static str> {
-        let Ok(mut value) = serde_json::to_value(&*self) else {
-            return Vec::new();
-        };
-        let mut changed = Vec::new();
-        for prop in PROPS {
-            // Nested (`{"light": {"key": 1.2}}`) or flat (`{"light.key": 1.2}`).
-            let given = changes.get(prop.path).or_else(|| at(changes, prop.path));
-            let Some(new) = given.and_then(|v| valid(prop.kind, v)) else {
-                continue;
-            };
-            if let Some(slot) = at_mut(&mut value, prop.path)
-                && *slot != new
-            {
-                *slot = new;
-                changed.push(prop.path);
-            }
-        }
-        if changed.is_empty() {
-            return changed;
-        }
-        if let Ok(merged) = serde_json::from_value::<Self>(value) {
-            *self = merged.clamped();
+        let changed = merge_props(self, PROPS, changes);
+        if !changed.is_empty() {
+            *self = self.clamped();
         }
         changed
     }
@@ -1749,34 +1795,7 @@ pub fn picture_size(crop_px: (f32, f32), out: (u32, u32), zooms: f32) -> [u32; 2
 
 /// The model-facing description of every property, for `scrawl-helper describe-environment`.
 pub fn schema() -> Value {
-    Value::Array(
-        PROPS
-            .iter()
-            .map(|p| {
-                let mut o = Map::new();
-                o.insert("path".into(), p.path.into());
-                o.insert("about".into(), p.about.into());
-                match p.kind {
-                    Kind::Number { min, max } => {
-                        o.insert("kind".into(), "number".into());
-                        o.insert("min".into(), f64::from(min).into());
-                        o.insert("max".into(), f64::from(max).into());
-                    }
-                    Kind::Color => {
-                        o.insert("kind".into(), "color".into());
-                    }
-                    Kind::Toggle => {
-                        o.insert("kind".into(), "toggle".into());
-                    }
-                    Kind::Choice(choices) => {
-                        o.insert("kind".into(), "choice".into());
-                        o.insert("choices".into(), choices.to_vec().into());
-                    }
-                }
-                Value::Object(o)
-            })
-            .collect(),
-    )
+    schema_of(PROPS)
 }
 
 #[cfg(test)]

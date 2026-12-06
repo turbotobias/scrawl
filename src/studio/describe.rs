@@ -19,7 +19,7 @@ pub struct Described {
 }
 
 /// Words that carry no change of their own.
-const FILLER: &[&str] = &[
+pub(super) const FILLER: &[&str] = &[
     "a",
     "an",
     "the",
@@ -186,13 +186,13 @@ const PRESET_WORDS: &[(&str, &[&str])] = &[
     ("Studio", &["studio"]),
 ];
 
-struct Clause {
-    words: Vec<String>,
-    used: Vec<bool>,
+pub(super) struct Clause {
+    pub(super) words: Vec<String>,
+    pub(super) used: Vec<bool>,
 }
 
 impl Clause {
-    fn new(text: &str) -> Self {
+    pub(super) fn new(text: &str) -> Self {
         let words: Vec<String> = text
             .split(|c: char| c.is_whitespace() || c == '/' || c == '-')
             .map(|w| {
@@ -209,7 +209,7 @@ impl Clause {
     }
 
     /// The first of `any` in the clause (marked used).
-    fn take(&mut self, any: &[&str]) -> Option<usize> {
+    pub(super) fn take(&mut self, any: &[&str]) -> Option<usize> {
         let i = (0..self.words.len())
             .find(|&i| !self.used[i] && any.contains(&self.words[i].as_str()))?;
         self.used[i] = true;
@@ -217,7 +217,7 @@ impl Clause {
     }
 
     /// Whether `phrase` (space separated) is in the clause; marks it used.
-    fn take_phrase(&mut self, phrase: &str) -> bool {
+    pub(super) fn take_phrase(&mut self, phrase: &str) -> bool {
         let parts: Vec<&str> = phrase.split(' ').collect();
         if parts.len() > self.words.len() {
             return false;
@@ -237,11 +237,11 @@ impl Clause {
         false
     }
 
-    fn has(&self, any: &[&str]) -> bool {
+    pub(super) fn has(&self, any: &[&str]) -> bool {
         self.words.iter().any(|w| any.contains(&w.as_str()))
     }
 
-    fn has_phrase(&self, phrase: &str) -> bool {
+    pub(super) fn has_phrase(&self, phrase: &str) -> bool {
         let parts: Vec<&str> = phrase.split(' ').collect();
         self.words
             .windows(parts.len())
@@ -249,7 +249,7 @@ impl Clause {
     }
 
     /// The first number in the clause, as written (`%` and `°` noted).
-    fn number(&mut self) -> Option<(f32, Unit)> {
+    pub(super) fn number(&mut self) -> Option<(f32, Unit)> {
         for (i, w) in self.words.iter().enumerate() {
             let (digits, unit) = if let Some(d) = w.strip_suffix('%') {
                 (d, Unit::Percent)
@@ -284,7 +284,7 @@ impl Clause {
     }
 
     /// How the clause asks: off, up or down, how much.
-    fn how(&mut self) -> How {
+    pub(super) fn how(&mut self) -> How {
         if self
             .take(&[
                 "no", "without", "remove", "none", "zero", "disable", "hide", "lose", "kill",
@@ -324,7 +324,7 @@ impl Clause {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Unit {
+pub(super) enum Unit {
     Plain,
     Percent,
     Degrees,
@@ -332,7 +332,7 @@ enum Unit {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum How {
+pub(super) enum How {
     Off,
     Up(f32),
     Down(f32),

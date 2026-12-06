@@ -865,6 +865,20 @@ Blueprint, Phone hero), describe what you want in words, or change any of its fo
 the preview to turn the camera. Save the result as your own preset. A description is read by Scrawl's
 own word list, and the words it doesn't know by Apple's on-device model, when the Mac has one.
 
+**Sound.** Studio can score the video: music written for it (ten styles from ambient and lo-fi to
+house, drum & bass and chiptune; drums, bass, chords, pad, arpeggio and melody, each with its own
+sounds), arranged on the video's own moments (builds before its biggest zooms and bursts of activity,
+drops on them, breaks after busy stretches, a melody that keeps out of the way of speech), effects
+on clicks, typing, zooms and drawing, and your voice cleaned (denoise, EQ, de-ess, compression),
+auto-tuned to the music's key if you like, or turned into radio, telephone or robot. The music ducks
+under your voice and the mix is brought to a set loudness. Pick a style, describe it ("chill lo-fi
+in A minor, no drums, auto-tune my voice"), change any of its fifty properties, roll another take,
+or save your own preset. **Make it like a song**: choose a song you like and the music takes its
+tempo, key, chord loop, groove and brightness (never its melody); *Closest of 6* makes six takes and
+keeps the one most like it. Drop audio files on the timeline to lay them in (level, pitch, speed,
+fades, loop, reverse, on the beat). Everything is synthesized and mixed on the Mac; the preview plays
+the mix once it's made, and the export uses it.
+
 ## Keeping captures small
 
 Captures would otherwise pile up (mostly video). The app cleans up shortly after launch and then

@@ -13,6 +13,9 @@
 //   scrawl-helper probe MOVIE                           duration and video size
 //   scrawl-helper shrink MOVIE --out FILE.mov [--max-edge PX] [--bitrate BPS]   HEVC copy, same timeline
 //   scrawl-helper export PLAN.json                      shareable .mp4: crop/camera, burned-in ink, audio (Export.swift)
+//   scrawl-helper sound PLAN.json --out MIX.wav [--analyze]   Studio's music, effects and voice, mixed (Sound.swift)
+//   scrawl-helper analyze-song FILE                     a song's tempo, key, chords, groove and energy (SoundAnalysis.swift)
+//   scrawl-helper split-audio FILE --out-dir DIR        a song as drums, harmonic, bass, center and sides WAVs
 //   scrawl-helper permissions                           what Scrawl has been granted, as JSON
 //   scrawl-helper bluetooth-connect ADDRESS              bring a headset another device took back to this Mac (Bluetooth.swift)
 //   scrawl-helper sck-probe [--watch SECONDS]           can this process capture with ScreenCaptureKit (ScreenProbe.swift)
@@ -182,6 +185,16 @@ case "still":
   guard arguments.count >= 2, let out = option("--out", in: arguments) else { fail("still needs PLAN.json --at MS --out FILE.png") }
   let ms = option("--at", in: arguments).flatMap(Double.init) ?? 0
   runAsync { try await Exporter.still(plan: URL(filePath: arguments[1]), ms: ms, out: URL(filePath: out)) }
+case "sound":
+  guard arguments.count >= 2, let out = option("--out", in: arguments) else { fail("sound needs PLAN.json --out MIX.wav") }
+  let analyze = arguments.contains("--analyze")
+  runAsync { emit(try await SoundRenderer.run(plan: URL(filePath: arguments[1]), out: URL(filePath: out), analyze: analyze)) }
+case "analyze-song":
+  guard arguments.count >= 2 else { fail("analyze-song needs FILE") }
+  runAsync { emit(try await SongAnalysis.run(URL(filePath: arguments[1]))) }
+case "split-audio":
+  guard arguments.count >= 2, let dir = option("--out-dir", in: arguments) else { fail("split-audio needs FILE --out-dir DIR") }
+  runAsync { emit(try await SongAnalysis.split(URL(filePath: arguments[1]), outDir: URL(filePath: dir))) }
 case "describe-environment":
   guard arguments.count >= 2 else { fail("describe-environment needs INPUT.json") }
   runAsync { emit(await EnvironmentPrompt.run(input: URL(filePath: arguments[1]))) }

@@ -16,6 +16,8 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::environment::{self, Environment};
+use super::music::{self, Match, SoundPlan};
+use super::sound::{self, Sound};
 use super::{Doc, Op, Placed, Wallpaper};
 use crate::export;
 use crate::model::{InteractionEvent, ScrawlBundle};
@@ -43,6 +45,9 @@ struct Session {
     undo: Vec<Doc>,
     redo: Vec<Doc>,
     last_settings: Option<Instant>,
+    /// The sound the last state planned, and how close each render came to the reference.
+    sound: Option<SoundPlan>,
+    matches: std::collections::HashMap<String, Match>,
 }
 
 impl Session {
@@ -66,8 +71,28 @@ impl Session {
             anyhow::anyhow!("Studio couldn't plan the camera for that ({why})")
         })??;
         self.timeline = built.zooms;
+        self.sound = built.sound;
         let presets = environment::all_presets(&environment::user_presets_path());
+        let sound_presets = sound::all_presets(&sound::user_presets_path());
+        let sound = self.sound.as_ref().map(|plan| {
+            let mix = plan.mix_path();
+            json!({
+                "lane": plan.lane(),
+                "mix": mix,
+                "ready": mix.is_file(),
+                "music": plan.has_music(),
+                "match": self.matches.get(&plan.hash()),
+            })
+        });
         Ok(json!({
+            "sound": sound,
+            "soundPresets": sound_presets.iter().map(|p| json!({
+                "name": p.name, "builtIn": p.built_in, "style": p.sound.music.style,
+            })).collect::<Vec<_>>(),
+            "soundPreset": sound::preset_name(&self.doc.settings.sound, &sound_presets),
+            "reference": self.doc.reference.as_ref().map(|r| json!({
+                "name": r.name, "summary": r.analysis.summary(), "path": r.path,
+            })),
             "doc": self.doc,
             "plan": built.plan,
             "timeline": self.timeline,
@@ -181,6 +206,173 @@ pub fn describe(text: &str, current: &Environment) -> Description {
     }
 }
 
+/// What a description of the sound did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundDescription {
+    pub sound: Sound,
+    pub understood: Vec<String>,
+    pub unknown: Vec<String>,
+    pub by_model: bool,
+}
+
+impl SoundDescription {
+    fn as_description(&self) -> Description {
+        Description {
+            environment: Environment::default(),
+            understood: self.understood.clone(),
+            unknown: self.unknown.clone(),
+            by_model: self.by_model,
+        }
+    }
+
+    pub fn json(&self) -> Value {
+        self.as_description().json()
+    }
+
+    pub fn line(&self) -> String {
+        self.as_description().line()
+    }
+}
+
+const SOUND_MODEL: &str = "You set up the music and sound of a screen-recording video in a \
+    video editor: the style of music, its tempo, key, energy and parts (drums, bass, chords, pad, \
+    arpeggio, melody) and their instruments, sound effects on what happens in the video, the mix, \
+    and how the speaker's voice is processed.";
+
+/// `text` read into the sound: the word list first, the on-device model for what it can't place.
+pub fn describe_sound(text: &str, current: &Sound) -> SoundDescription {
+    let presets = sound::all_presets(&sound::user_presets_path());
+    let words = sound::describe(text, current, &presets);
+    let local = SoundDescription {
+        sound: words.sound,
+        understood: words.understood,
+        unknown: words.unknown,
+        by_model: false,
+    };
+    if local.unknown.is_empty() {
+        return local;
+    }
+    let input = json!({
+        "prompt": text,
+        "instructions": SOUND_MODEL,
+        "current": current,
+        "properties": sound::schema(),
+    });
+    match crate::helper::describe_environment(&input) {
+        Ok(changes) => {
+            let mut sound = local.sound;
+            sound.on = true;
+            let changed = sound.merge(&changes);
+            if changed.is_empty() {
+                return local;
+            }
+            let mut understood = local.understood.clone();
+            understood.extend(changed.iter().map(|p| (*p).to_owned()));
+            SoundDescription {
+                sound,
+                understood,
+                unknown: Vec::new(),
+                by_model: true,
+            }
+        }
+        Err(error) => {
+            crate::capture::scrawl_log(format!("Studio sound: on-device model: {error:#}"));
+            local
+        }
+    }
+}
+
+/// A song read for the music to be made like it.
+pub fn reference(song: &Path) -> Result<music::Reference> {
+    let analysis = crate::helper::analyze_song(song)
+        .with_context(|| format!("Could not read {}", song.display()))?;
+    anyhow::ensure!(analysis.tempo > 0.0, "No beat found in {}", song.display());
+    Ok(music::Reference {
+        path: song.to_path_buf(),
+        name: song
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        analysis,
+    })
+}
+
+/// The take (`seed`) among the next `tries` whose music comes closest to the reference, and
+/// how close; `report` hears each try.
+fn closest_take(
+    source: &export::Source,
+    bundle: &ScrawlBundle,
+    doc: &Doc,
+    tries: u32,
+    report: &mut dyn FnMut(u32),
+) -> Result<(f32, Match)> {
+    let reference = doc
+        .reference
+        .as_ref()
+        .context("Choose a song to match first")?;
+    let mut best: Option<(f32, Match)> = None;
+    let first = doc.settings.sound.music.seed.max(1.0);
+    for k in 0..tries {
+        report(k);
+        let mut doc = doc.clone();
+        doc.settings.sound.on = true;
+        doc.settings.sound.music.seed = ((first - 1.0 + k as f32) % 999.0) + 1.0;
+        let options = export::Options {
+            studio: Some(doc.clone()),
+            ..Default::default()
+        };
+        let built = export::build(source, bundle, &options, Path::new(""))?;
+        let Some(plan) = built.sound else { continue };
+        let Some(made) = export::render_sound(&plan, true)? else {
+            continue;
+        };
+        let m = music::compare(&made, &reference.analysis);
+        if best.is_none_or(|(_, b)| m.score > b.score) {
+            best = Some((doc.settings.sound.music.seed, m));
+        }
+    }
+    best.context("No take could be made")
+}
+
+/// Renders the capture's sound (its `studio.json`) to `out`: the mix the export uses.
+pub fn mix(bundle: &Path, out: &Path) -> Result<String> {
+    let (dir, loaded) = crate::handoff::load_bundle(bundle)?;
+    let doc = Doc::load(&dir);
+    let source = export::Source::open(&dir, &loaded)?;
+    let options = export::Options {
+        studio: Some(doc.clone()),
+        ..Default::default()
+    };
+    let built = export::build(&source, &loaded, &options, Path::new(""))?;
+    let plan = built
+        .sound
+        .context("The sound is off for this capture (turn it on with --sound STYLE)")?;
+    let analysis = export::render_sound(&plan, doc.reference.is_some())?;
+    std::fs::copy(plan.mix_path(), out)
+        .with_context(|| format!("Could not write {}", out.display()))?;
+    let mut line = format!(
+        "Wrote {} · {} · {:.0} BPM · {} · {}",
+        out.display(),
+        sound::style_title(plan.style),
+        plan.tempo,
+        plan.lane()["key"].as_str().unwrap_or(""),
+        plan.sections
+            .iter()
+            .map(|s| s.kind)
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    if let (Some(made), Some(reference)) = (analysis, &doc.reference) {
+        let m = music::compare(&made, &reference.analysis);
+        line.push_str(&format!(
+            " · {:.0}% like {}",
+            m.score * 100.0,
+            reference.name
+        ));
+    }
+    Ok(line)
+}
+
 /// The finished frame at `at_ms` as a PNG, with the capture's Studio settings.
 pub fn still(bundle: &Path, at_ms: Option<u64>, png: &Path) -> Result<()> {
     let (dir, loaded) = crate::handoff::load_bundle(bundle)?;
@@ -191,12 +383,55 @@ pub fn still(bundle: &Path, at_ms: Option<u64>, png: &Path) -> Result<()> {
     export::still(&dir, &loaded, &options, at_ms, png)
 }
 
-/// Applies a preset or a description to a capture's `studio.json` without the window (`scrawl
-/// studio --preset`, `--describe`). Returns what changed, as a line.
-pub fn change(bundle: &Path, preset: Option<&str>, text: Option<&str>) -> Result<String> {
+/// What `scrawl studio` changes without the window.
+#[derive(Default)]
+pub struct Changes<'a> {
+    pub preset: Option<&'a str>,
+    pub text: Option<&'a str>,
+    pub sound: Option<&'a str>,
+    pub sound_text: Option<&'a str>,
+    pub reference: Option<&'a Path>,
+}
+
+impl Changes<'_> {
+    pub fn any(&self) -> bool {
+        self.preset.is_some()
+            || self.text.is_some()
+            || self.sound.is_some()
+            || self.sound_text.is_some()
+            || self.reference.is_some()
+    }
+}
+
+/// Applies presets, descriptions and a reference song to a capture's `studio.json` without the
+/// window (`scrawl studio --preset`, `--describe`, `--sound`, `--sound-describe`, `--reference`).
+/// Returns what changed, as lines.
+pub fn change_all(bundle: &Path, changes: &Changes) -> Result<String> {
+    let (preset, text) = (changes.preset, changes.text);
     let (dir, _) = crate::handoff::load_bundle(bundle)?;
     let mut doc = Doc::load(&dir);
     let mut lines = Vec::new();
+    if let Some(song) = changes.reference {
+        let reference = reference(song)?;
+        lines.push(format!(
+            "Reference: {} ({})",
+            reference.name,
+            reference.analysis.summary()
+        ));
+        doc.reference = Some(reference);
+        doc.settings.sound.on = true;
+    }
+    if let Some(name) = changes.sound {
+        let user = sound::user_presets_path();
+        doc.settings.sound = sound::apply_preset(&doc.settings.sound, name, &user)
+            .with_context(|| format!("No sound named {name:?}"))?;
+        lines.push(format!("Sound: {name}"));
+    }
+    if let Some(text) = changes.sound_text {
+        let described = describe_sound(text, &doc.settings.sound);
+        doc.settings.sound = described.sound;
+        lines.push(format!("Sound: {}", described.line()));
+    }
     if let Some(name) = preset {
         let environment = environment::apply_preset(
             &doc.settings.environment,
@@ -249,6 +484,30 @@ impl Session {
         changed
     }
 
+    /// A new sound as one step to undo.
+    fn set_sound(&mut self, sound: Sound) -> bool {
+        let mut settings = self.doc.settings;
+        settings.sound = sound;
+        self.last_settings = None;
+        let changed = self.apply(&Op::Settings { settings });
+        self.last_settings = None;
+        changed
+    }
+
+    /// The whole doc replaced, as one step to undo.
+    fn replace_doc(&mut self, doc: Doc) -> bool {
+        if doc == self.doc {
+            return false;
+        }
+        self.undo.push(std::mem::replace(&mut self.doc, doc));
+        if self.undo.len() > HISTORY {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.last_settings = None;
+        true
+    }
+
     fn apply(&mut self, op: &Op) -> bool {
         match op {
             Op::Preset { name } => {
@@ -276,6 +535,41 @@ impl Session {
             }
             // Read on its own thread (`run`), then applied as `set_environment`.
             Op::Describe { .. } => false,
+            Op::SoundPreset { name } => {
+                let user = sound::user_presets_path();
+                match sound::apply_preset(&self.doc.settings.sound, name, &user) {
+                    Some(sound) => self.set_sound(sound),
+                    None => false,
+                }
+            }
+            Op::SaveSoundPreset { name } => {
+                let path = sound::user_presets_path();
+                if let Err(error) = sound::save_user_preset(&path, name, &self.doc.settings.sound) {
+                    crate::capture::scrawl_log(format!(
+                        "Studio: sound preset not saved: {error:#}"
+                    ));
+                }
+                false
+            }
+            Op::DeleteSoundPreset { name } => {
+                let path = sound::user_presets_path();
+                if let Err(error) = sound::delete_user_preset(&path, name) {
+                    crate::capture::scrawl_log(format!(
+                        "Studio: sound preset not deleted: {error:#}"
+                    ));
+                }
+                false
+            }
+            Op::DescribeSound { .. } | Op::MatchReference => false,
+            Op::Reference { path: None } => {
+                if self.doc.reference.is_none() {
+                    return false;
+                }
+                let mut doc = self.doc.clone();
+                doc.reference = None;
+                self.replace_doc(doc)
+            }
+            Op::Reference { path: Some(_) } => false,
             Op::Undo => {
                 let Some(previous) = self.undo.pop() else {
                     return false;
@@ -358,6 +652,96 @@ fn words(bundle: &ScrawlBundle) -> Vec<Value> {
             ])
         })
         .collect()
+}
+
+/// Renders waiting their turn: one at a time, and only the newest of those asked for.
+#[derive(Default)]
+struct Renders {
+    running: bool,
+    wanted: Option<(SoundPlan, Option<music::Analysis>)>,
+}
+
+type RenderQueue = Arc<Mutex<Renders>>;
+
+/// Renders the sound the session last planned unless it already is (and reads how close it
+/// came to the reference); the window hears `soundReady` with the mix to play.
+fn render_sound(session: &Arc<Mutex<Session>>, pipe: &Pipe, queue: &RenderQueue) {
+    let wanted = {
+        let Ok(s) = session.lock() else { return };
+        let Some(plan) = s.sound.clone() else { return };
+        let reference = s
+            .doc
+            .reference
+            .as_ref()
+            .filter(|_| plan.has_music())
+            .map(|r| r.analysis.clone());
+        let unmatched = reference.is_some() && !s.matches.contains_key(&plan.hash());
+        if plan.mix_path().is_file() && !unmatched {
+            return;
+        }
+        (plan, reference)
+    };
+    let Ok(mut q) = queue.lock() else { return };
+    q.wanted = Some(wanted);
+    if q.running {
+        return;
+    }
+    q.running = true;
+    drop(q);
+    let (session, thread_pipe, thread_queue) =
+        (Arc::clone(session), Arc::clone(pipe), Arc::clone(queue));
+    let spawned = std::thread::Builder::new()
+        .name("scrawl-studio-sound".into())
+        .spawn(move || {
+            loop {
+                let next = {
+                    let Ok(mut q) = thread_queue.lock() else { return };
+                    match q.wanted.take() {
+                        Some(next) => next,
+                        None => {
+                            q.running = false;
+                            return;
+                        }
+                    }
+                };
+                let (plan, reference) = next;
+                let started = Instant::now();
+                match export::render_sound(&plan, reference.is_some()) {
+                    Ok(analysis) => {
+                        let m = analysis
+                            .zip(reference.as_ref())
+                            .map(|(made, wanted)| music::compare(&made, wanted));
+                        if let Some(m) = m
+                            && let Ok(mut s) = session.lock()
+                        {
+                            s.matches.insert(plan.hash(), m);
+                        }
+                        crate::capture::scrawl_log(format!(
+                            "Studio sound: rendered in {:.1}s{}",
+                            started.elapsed().as_secs_f32(),
+                            m.map(|m| format!(", {:.0}% like the reference", m.score * 100.0))
+                                .unwrap_or_default()
+                        ));
+                        send(
+                            &thread_pipe,
+                            &json!({"soundReady": {"mix": plan.mix_path(), "match": m}}),
+                        );
+                    }
+                    Err(error) => {
+                        crate::capture::scrawl_log(format!("Studio sound: {error:#}"));
+                        send(
+                            &thread_pipe,
+                            &json!({"soundError": {"mix": plan.mix_path(), "error": format!("{error:#}")}}),
+                        );
+                    }
+                }
+            }
+        });
+    if spawned.is_err()
+        && let Ok(mut q) = queue.lock()
+    {
+        q.running = false;
+    }
 }
 
 fn export_in_background(
@@ -500,6 +884,8 @@ fn run(
         undo: Vec::new(),
         redo: Vec::new(),
         last_settings: None,
+        sound: None,
+        matches: std::collections::HashMap::new(),
     };
     let state = session.state()?;
 
@@ -532,6 +918,7 @@ fn run(
                     "name": w, "colors": w.colors()
                 })).collect::<Vec<_>>(),
                 "environment": environment::schema(),
+                "sound": sound::schema(),
             },
             "state": state,
         }),
@@ -561,6 +948,8 @@ fn run(
     }
 
     let exporting = Arc::new(AtomicBool::new(false));
+    let renders: RenderQueue = Arc::default();
+    render_sound(&session, &pipe, &renders);
     for line in BufReader::new(stdout).lines() {
         let Ok(line) = line else { break };
         let op = match serde_json::from_str::<Op>(&line) {
@@ -601,12 +990,130 @@ fn run(
             });
             continue;
         }
-        let Ok(mut session) = session.lock() else {
-            break;
-        };
-        let before = session.doc.clone();
-        let changed = session.apply(&op);
-        answer_or_undo(&mut session, &pipe, &op, before, changed);
+        if let Op::DescribeSound { text } = &op {
+            let (session, pipe, renders, text) = (
+                Arc::clone(&session),
+                Arc::clone(&pipe),
+                Arc::clone(&renders),
+                text.clone(),
+            );
+            let current = {
+                let Ok(s) = session.lock() else { break };
+                s.doc.settings.sound
+            };
+            std::thread::spawn(move || {
+                let described = describe_sound(&text, &current);
+                crate::capture::scrawl_log(format!("Studio sound describe: {}", described.line()));
+                {
+                    let Ok(mut s) = session.lock() else { return };
+                    let changed = s.set_sound(described.sound);
+                    let mut message = described.json();
+                    message["what"] = json!("sound");
+                    answer(&mut s, &pipe, changed, Some(message));
+                }
+                render_sound(&session, &pipe, &renders);
+            });
+            continue;
+        }
+        if let Op::Reference { path: Some(path) } = &op {
+            // Reading a song takes a few seconds.
+            let (session, pipe, renders, path) = (
+                Arc::clone(&session),
+                Arc::clone(&pipe),
+                Arc::clone(&renders),
+                path.clone(),
+            );
+            std::thread::spawn(move || {
+                let read = reference(&path);
+                {
+                    let Ok(mut s) = session.lock() else { return };
+                    match read {
+                        Ok(reference) => {
+                            crate::capture::scrawl_log(format!(
+                                "Studio sound: reference {} ({})",
+                                reference.name,
+                                reference.analysis.summary()
+                            ));
+                            let mut doc = s.doc.clone();
+                            doc.reference = Some(reference);
+                            doc.settings.sound.on = true;
+                            let changed = s.replace_doc(doc);
+                            answer(&mut s, &pipe, changed, None);
+                            send(&pipe, &json!({"soundTask": {"done": "reference"}}));
+                        }
+                        Err(error) => {
+                            crate::capture::scrawl_log(format!("Studio sound: {error:#}"));
+                            send(
+                                &pipe,
+                                &json!({"error": format!("{error:#}"), "soundTask": {"done": "reference"}}),
+                            );
+                        }
+                    }
+                }
+                render_sound(&session, &pipe, &renders);
+            });
+            continue;
+        }
+        if op == Op::MatchReference {
+            let (session, pipe, renders) = (
+                Arc::clone(&session),
+                Arc::clone(&pipe),
+                Arc::clone(&renders),
+            );
+            let snapshot = {
+                let Ok(s) = session.lock() else { break };
+                (s.dir.clone(), s.bundle.clone(), s.doc.clone())
+            };
+            std::thread::spawn(move || {
+                let (dir, bundle, doc) = snapshot;
+                const TRIES: u32 = 6;
+                let found = export::Source::open(&dir, &bundle).and_then(|mut source| {
+                    source.defer_layout = true;
+                    source.settle_layout(export::layout::Layout::load(&dir));
+                    closest_take(&source, &bundle, &doc, TRIES, &mut |k| {
+                        send(
+                            &pipe,
+                            &json!({"soundTask": {"task": "match", "progress": f64::from(k) / f64::from(TRIES)}}),
+                        );
+                    })
+                });
+                {
+                    let Ok(mut s) = session.lock() else { return };
+                    match found {
+                        Ok((seed, m)) => {
+                            crate::capture::scrawl_log(format!(
+                                "Studio sound: take {seed} is closest ({:.0}%)",
+                                m.score * 100.0
+                            ));
+                            let mut sound = s.doc.settings.sound;
+                            sound.on = true;
+                            sound.music.seed = seed;
+                            let changed = s.set_sound(sound);
+                            answer(&mut s, &pipe, changed, None);
+                            send(&pipe, &json!({"soundTask": {"done": "match", "match": m}}));
+                        }
+                        Err(error) => {
+                            crate::capture::scrawl_log(format!("Studio sound: {error:#}"));
+                            send(
+                                &pipe,
+                                &json!({"error": format!("{error:#}"), "soundTask": {"done": "match"}}),
+                            );
+                        }
+                    }
+                }
+                render_sound(&session, &pipe, &renders);
+            });
+            continue;
+        }
+        {
+            let Ok(mut session) = session.lock() else {
+                break;
+            };
+            let before = session.doc.clone();
+            let changed = session.apply(&op);
+            answer_or_undo(&mut session, &pipe, &op, before, changed);
+        }
+        render_sound(&session, &pipe, &renders);
     }
     // Let an export in flight finish before the process (the CLI) exits.
     while exporting.load(Ordering::SeqCst) {

@@ -158,6 +158,19 @@ fn hex_status() {
     println!("Next recording uses: {}", next(chosen.as_deref()));
 }
 
+#[derive(Subcommand, Debug)]
+enum SoundCommand {
+    /// Tempo, key, chords per bar, the repeating progression, groove and energy of a song, as
+    /// JSON.
+    Analyze { song: PathBuf },
+    /// Split a song into drums, harmonic, bass, center (mostly the voice) and sides WAVs.
+    Split {
+        song: PathBuf,
+        #[arg(long, default_value = ".")]
+        out_dir: PathBuf,
+    },
+}
+
 #[derive(Subcommand)]
 enum MicCommand {
     /// The connected microphones (id, name), marking the default and the one recordings use.
@@ -540,10 +553,32 @@ enum Command {
         /// Write the finished frame at `--at` to this PNG (export quality) and exit.
         #[arg(long)]
         still: Option<PathBuf>,
+        /// Music, sound effects and voice for the video from a style (`Lo-fi`, `Upbeat`, `House`,
+        /// `Synthwave`, `Cinematic`, `Trap`, `Drum & bass`, `Piano`, `Chiptune`, `Ambient`, one
+        /// you saved, or `None` for the recording's own audio), saved without opening the window.
+        #[arg(long)]
+        sound: Option<String>,
+        /// Change the sound by describing it ("chill lofi in A minor, no drums, auto-tune my
+        /// voice"), saved without opening the window.
+        #[arg(long)]
+        sound_describe: Option<String>,
+        /// Make the music like this song: its tempo, key, chords, groove and energy (never its
+        /// melody), saved without opening the window.
+        #[arg(long)]
+        reference: Option<PathBuf>,
+        /// Render the sound (music, effects and voice, as the export mixes it) to this WAV.
+        #[arg(long)]
+        mix: Option<PathBuf>,
         /// Open the window in front with the keys. Without it, a window opened from an agent's
         /// shell (no terminal) goes just behind the window in front.
         #[arg(long)]
         front: bool,
+    },
+    /// Read a song the way Studio's sound does (tempo, key, chords, groove, energy), or split it
+    /// into parts.
+    Sound {
+        #[command(subcommand)]
+        command: SoundCommand,
     },
     /// Fix a capture's words (select what was misheard, type what you said); names you fix are
     /// learned for next time. `--text` applies a whole new transcript without the window.
@@ -1978,9 +2013,7 @@ pub fn record_screen(
         && target.mode != CaptureMode::Window
     {
         return Err(recorder::Failure {
-            message: format!(
-                "No window on screen matches “{name}” (`scrawl windows` lists them)."
-            ),
+            message: format!("No window on screen matches “{name}” (`scrawl windows` lists them)."),
             code: 1,
         });
     }
@@ -2028,9 +2061,8 @@ fn record_target(
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
     );
     let started_at = std::time::Instant::now();
-    let window_log = (target.mode == CaptureMode::Display).then(|| {
-        windows::WindowLogger::start(target.frame, started_at, std::sync::Arc::default())
-    });
+    let window_log = (target.mode == CaptureMode::Display)
+        .then(|| windows::WindowLogger::start(target.frame, started_at, std::sync::Arc::default()));
     let pointer = studio::recording_for_studio()
         .then(|| studio::record::Recorder::start(target.frame, started_at))
         .flatten();
@@ -2701,25 +2733,51 @@ fn main() -> Result<()> {
             preset,
             describe,
             still,
+            sound,
+            sound_describe,
+            reference,
+            mix,
             front,
         } => {
-            if preset.is_some() || describe.is_some() {
-                println!(
-                    "{}",
-                    studio::editor::change(&bundle, preset.as_deref(), describe.as_deref())?
-                );
+            let changes = studio::editor::Changes {
+                preset: preset.as_deref(),
+                text: describe.as_deref(),
+                sound: sound.as_deref(),
+                sound_text: sound_describe.as_deref(),
+                reference: reference.as_deref(),
+            };
+            if changes.any() {
+                println!("{}", studio::editor::change_all(&bundle, &changes)?);
+            }
+            if let Some(out) = &mix {
+                println!("{}", studio::editor::mix(&bundle, out)?);
             }
             if let Some(png) = still {
                 studio::editor::still(&bundle, at, &png)?;
                 println!("Wrote {}", png.display());
                 return Ok(());
             }
-            if (preset.is_some() || describe.is_some()) && render.is_none() {
+            if (changes.any() || mix.is_some()) && render.is_none() {
                 return Ok(());
             }
             helper::open_windows_from_shell(front);
             studio::editor::open(&bundle, render.map(|path| (path, at)), || {})
         }
+        Command::Sound { command } => match command {
+            SoundCommand::Analyze { song } => {
+                let analysis = helper::analyze_song(&song)?;
+                println!("{}", serde_json::to_string_pretty(&analysis)?);
+                eprintln!("{}", analysis.summary());
+                Ok(())
+            }
+            SoundCommand::Split { song, out_dir } => {
+                std::fs::create_dir_all(&out_dir)?;
+                for file in helper::split_audio(&song, &out_dir)? {
+                    println!("{}", file.display());
+                }
+                Ok(())
+            }
+        },
         Command::Improve {
             bundle,
             text,

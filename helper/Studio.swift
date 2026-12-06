@@ -2,6 +2,7 @@
 import AppKit
 import CoreImage
 import SwiftUI
+import UniformTypeIdentifiers
 
 // `scrawl-helper studio [--render FILE.png [--at MS]]`: the Studio editor.
 //
@@ -12,8 +13,11 @@ import SwiftUI
 // window plays the recording through that plan (`PlanRenderer`, as AVPlayer's video composition)
 // and sends each change back as one `{"op": ...}` line: `settings`, `zoom`, `addZoom`,
 // `removeZoom`, `resetZoom`, `trim`, `resetAll`, `undo`, `redo`, `export`, and for the 3D
-// environment (StudioEnvironment.swift) `preset`, `savePreset`, `deletePreset`, `describe`. With `--render` it
-// draws the window with the frame at `--at` to a PNG and exits, for checking the layout.
+// environment (StudioEnvironment.swift) `preset`, `savePreset`, `deletePreset`, `describe`, and for the
+// sound (StudioSound.swift) `soundPreset`, `saveSoundPreset`, `deleteSoundPreset`, `describeSound`,
+// `reference`, `matchReference`, `addSound`, `editSound`, `removeSound`. The preview plays the video
+// with the sound's mix once Scrawl has made it (`soundReady`). With `--render` it draws the window
+// with the frame at `--at` to a PNG and exits, for checking the layout.
 
 // MARK: - What Scrawl sends
 
@@ -52,6 +56,8 @@ struct StudioSettings: Codable, Equatable {
   var output = StudioOutput()
   /// Kept as Scrawl sent it; the Environment section changes it by path.
   var environment: JSONValue = .object([:])
+  /// Likewise for the Sound section.
+  var sound: JSONValue = .object([:])
 }
 
 struct StudioZoom: Decodable, Equatable {
@@ -66,6 +72,8 @@ struct StudioZoom: Decodable, Equatable {
 struct StudioDocument: Decodable {
   var settings: StudioSettings
   var trim: [Double]?
+  /// Audio files laid on the timeline, kept whole.
+  var sounds: [JSONValue]?
 }
 
 struct StudioState: Decodable {
@@ -78,6 +86,11 @@ struct StudioState: Decodable {
   var presets: [StudioPreset]?
   /// The preset the environment is, if it is one.
   var preset: String?
+  /// The sound's plan for the lane and its mix; none when the recording plays as it was.
+  var sound: StudioSoundState?
+  var soundPresets: [StudioSoundPreset]?
+  var soundPreset: String?
+  var reference: StudioReference?
 }
 
 struct StudioEvent: Hashable {
@@ -160,11 +173,29 @@ final class StudioModel: ObservableObject {
   /// A description is being read (the on-device model can take a few seconds).
   @Published var describing = false
   @Published var described: StudioDescribed?
+  @Published var soundProps: [StudioEnvProp] = []
+  @Published var sound: StudioSoundState?
+  @Published var soundPresets: [StudioSoundPreset] = []
+  @Published var soundPreset: String?
+  @Published var reference: StudioReference?
+  @Published var clips: [JSONValue] = []
+  @Published var selectedClip: Int?
+  @Published var soundTask: StudioSoundTask?
+  @Published var soundError: String?
+  @Published var describingSound = false
+  @Published var describedSound: StudioDescribed?
 
   var send: ([String: Any]) -> Void = { emit($0) }
   let box = RenderBox()
   let player = AVPlayer()
   private var asset: AVURLAsset?
+  /// What the player plays: the recording, or the recording's video with the sound's mix.
+  private var playerAsset: AVAsset?
+  /// The mix playing, none: the recording's own audio.
+  private var mixURL: URL?
+  private var clipQueued: Set<Int> = []
+  /// Off for `--render`: a still needs no sound.
+  var playsMix = true
   private var composition: AVVideoComposition?
   private var renderSize = CGSize.zero
   private var plan: ExportPlan?
@@ -198,6 +229,7 @@ final class StudioModel: ObservableObject {
         return StudioWallpaper(name: name, colors: colors)
       }
       envProps = (initial["environment"] as? [[String: Any]] ?? []).compactMap(StudioEnvProp.init)
+      soundProps = (initial["sound"] as? [[String: Any]] ?? []).compactMap(StudioEnvProp.init)
       trimEnd = duration
     }
     if let state = object["state"] {
@@ -212,7 +244,10 @@ final class StudioModel: ObservableObject {
           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { return }
     if let state = object["state"] { receive(state: state) }
-    if let described = object["described"] as? [String: Any] { receiveDescribed(described) }
+    if let described = object["described"] as? [String: Any] {
+      if (described["what"] as? String) == "sound" { receiveDescribedSound(described) } else { receiveDescribed(described) }
+    }
+    receiveSound(object)
     if let state = object["layoutState"] {
       // Sent unasked, so it answers no change in flight.
       inFlight += 1
@@ -231,6 +266,7 @@ final class StudioModel: ObservableObject {
       // With a state (the change undone) that state already answered the change in flight.
       if object["state"] == nil { inFlight = max(0, inFlight - 1) }
       describing = false
+      describingSound = false
       self.error = error
     }
   }
@@ -248,6 +284,11 @@ final class StudioModel: ObservableObject {
     readingLayout = state.readingLayout ?? false
     presets = state.presets ?? []
     preset = state.preset
+    if state.sound?.mix != sound?.mix { soundError = nil }
+    sound = state.sound
+    soundPresets = state.soundPresets ?? []
+    soundPreset = state.soundPreset
+    reference = state.reference
     if inFlight == 0 {
       // A slider still moving would jump back to an older value; only settle when caught up.
       quiet = true
@@ -255,11 +296,19 @@ final class StudioModel: ObservableObject {
       quiet = false
       trimStart = state.doc.trim?.first ?? 0
       trimEnd = state.doc.trim?.last ?? duration
+      clips = state.doc.sounds ?? []
     }
     if let selected, selected >= timeline.count { self.selected = nil }
+    if let selectedClip, selectedClip >= clips.count { self.selectedClip = nil }
     outputSize = CGSize(width: state.plan.width, height: state.plan.height)
     if asset == nil { prepare(video: state.plan.video) }
     updatePreview()
+    // A new mix plays once it's made; until then the last one keeps playing.
+    if let sound {
+      if sound.ready { useMix(sound.mix) }
+    } else {
+      useMix(nil)
+    }
   }
 
   // MARK: Requests
@@ -318,6 +367,18 @@ final class StudioModel: ObservableObject {
     request("resetZoom", ["index": selected])
   }
 
+  /// A clip's latest change, sent at most every 80 ms while a slider moves.
+  func queueClip(_ index: Int) {
+    guard !clipQueued.contains(index) else { return }
+    clipQueued.insert(index)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+      guard let self else { return }
+      self.clipQueued.remove(index)
+      guard self.clips.indices.contains(index) else { return }
+      self.request("editSound", ["index": index, "clip": self.clips[index].any])
+    }
+  }
+
   func setTrim(start: Double, end: Double) {
     trimStart = start
     trimEnd = end
@@ -337,6 +398,7 @@ final class StudioModel: ObservableObject {
   private func prepare(video: String) {
     let asset = AVURLAsset(url: URL(filePath: video))
     self.asset = asset
+    playerAsset = asset
     let item = AVPlayerItem(asset: asset)
     player.replaceCurrentItem(with: item)
     player.actionAtItemEnd = .pause
@@ -352,8 +414,49 @@ final class StudioModel: ObservableObject {
     }
   }
 
+  /// Plays the video with `path`'s audio instead of its own (none: its own again).
+  func useMix(_ path: String?) {
+    let url = path.map { URL(filePath: $0) }
+    guard playsMix, url != mixURL, let asset else { return }
+    mixURL = url
+    Task { @MainActor in
+      var playable: AVAsset = asset
+      if let url {
+        let made = AVMutableComposition()
+        guard let duration = try? await asset.load(.duration),
+              let video = try? await asset.loadTracks(withMediaType: .video).first,
+              let track = made.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              (try? track.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: video, at: .zero)) != nil
+        else {
+          // Not playable: the next state tries again.
+          if self.mixURL == url { self.mixURL = nil }
+          return
+        }
+        track.preferredTransform = (try? await video.load(.preferredTransform)) ?? .identity
+        let mix = AVURLAsset(url: url)
+        if let audio = try? await mix.loadTracks(withMediaType: .audio).first,
+           let mixDuration = try? await mix.load(.duration),
+           let audioTrack = made.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+          try? audioTrack.insertTimeRange(CMTimeRange(start: .zero, duration: CMTimeMinimum(duration, mixDuration)), of: audio, at: .zero)
+        }
+        playable = made
+      }
+      // A newer mix was asked for while this one was being put together.
+      guard self.mixURL == url else { return }
+      let wasPlaying = self.playing
+      self.player.pause()
+      self.playerAsset = playable
+      self.player.replaceCurrentItem(with: AVPlayerItem(asset: playable))
+      self.composition = nil
+      self.renderSize = .zero
+      self.updatePreview()
+      self.seek(self.playhead)
+      if wasPlaying { self.player.play() }
+    }
+  }
+
   private func updatePreview() {
-    guard let plan, let asset else { return }
+    guard let plan, let asset = playerAsset else { return }
     let scale = min(1, 1600 / Double(max(plan.width, plan.height)))
     let size = CGSize(width: (Double(plan.width) * scale).rounded(), height: (Double(plan.height) * scale).rounded())
     box.set(PlanRenderer(plan: plan, scale: scale, preview: true))
@@ -372,6 +475,8 @@ final class StudioModel: ObservableObject {
         }
         request.finish(with: renderer.frame(source: request.sourceImage, ms: ms), context: box.context)
       }) else { return }
+      // The player moved on to another asset (a new mix) meanwhile: that one builds its own.
+      guard self.playerAsset === asset else { return }
       made.renderSize = size
       made.frameDuration = CMTime(value: 1, timescale: 60)
       self.composition = made
@@ -414,7 +519,7 @@ final class StudioModel: ObservableObject {
 
   /// For `--render`: the composited frame at `ms` as a still, instead of the live player.
   func renderStill(at ms: Double) {
-    guard let asset, let composition else { return }
+    guard let asset = playerAsset, let composition else { return }
     let generator = AVAssetImageGenerator(asset: asset)
     generator.videoComposition = composition
     generator.requestedTimeToleranceBefore = .zero
@@ -449,7 +554,7 @@ struct StudioView: View {
           .padding(.top, 8)
         transport
         StudioTimeline(model: model)
-          .frame(height: 150)
+          .frame(height: model.showsSoundLane ? 186 : 150)
           .padding(.horizontal, 16)
           .padding(.bottom, 14)
       }
@@ -630,6 +735,7 @@ struct StudioTimeline: View {
   @ObservedObject var model: StudioModel
   @State private var drag: (index: Int, start: Double, end: Double)?
   @State private var trimDrag: (start: Double, end: Double)?
+  @State private var dropping = false
 
   private let rulerHeight: CGFloat = 22
   private let laneHeight: CGFloat = 34
@@ -656,7 +762,10 @@ struct StudioTimeline: View {
           .frame(height: laneHeight)
           .contentShape(Rectangle())
           .onTapGesture(count: 2) { location in model.addZoom(at: t(location.x)) }
-          .onTapGesture { model.selected = nil }
+          .onTapGesture {
+            model.selected = nil
+            model.selectedClip = nil
+          }
         ForEach(Array(model.timeline.enumerated()), id: \.offset) { index, zoom in
           zoomBlock(index: index, zoom: zoom, x: x, t: t)
         }
@@ -664,6 +773,16 @@ struct StudioTimeline: View {
         // What happened: clicks, scrolls, keys, ink, and what was said.
         activity(x: x)
           .offset(y: rulerHeight + laneHeight + 14)
+
+        // The music's sections, bars and hits, and sounds laid on the timeline.
+        if model.showsSoundLane {
+          StudioSoundLane(model: model, width: width, height: soundHeight)
+            .offset(y: soundTop)
+        }
+        if dropping {
+          RoundedRectangle(cornerRadius: 6).strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
+            .allowsHitTesting(false)
+        }
 
         // Trimmed-off parts.
         Rectangle().fill(Color.black.opacity(0.35))
@@ -682,8 +801,22 @@ struct StudioTimeline: View {
           .offset(x: x(model.playhead) - 1)
           .allowsHitTesting(false)
       }
+      // Audio files dropped on the timeline go where they're dropped.
+      .onDrop(of: [.fileURL], isTargeted: $dropping) { providers, location in
+        let at = t(location.x)
+        for provider in providers {
+          _ = provider.loadObject(ofClass: URL.self) { url, _ in
+            guard let url else { return }
+            DispatchQueue.main.async { model.addSound(url, at: at) }
+          }
+        }
+        return !providers.isEmpty
+      }
     }
   }
+
+  private var soundTop: CGFloat { rulerHeight + laneHeight + 54 }
+  private let soundHeight: CGFloat = 30
 
   private func ruler(width: CGFloat) -> some View {
     Canvas { ctx, size in
@@ -755,6 +888,7 @@ struct StudioTimeline: View {
       )
       .onTapGesture {
         model.selected = index
+        model.selectedClip = nil
         model.seek(zoom.start)
       }
   }
@@ -789,7 +923,7 @@ struct StudioTimeline: View {
   private func trimHandle(at px: CGFloat, leading: Bool, t: @escaping (CGFloat) -> Double) -> some View {
     RoundedRectangle(cornerRadius: 2)
       .fill(Color.yellow)
-      .frame(width: 5, height: rulerHeight + laneHeight + 54)
+      .frame(width: 5, height: rulerHeight + laneHeight + 54 + (model.showsSoundLane ? soundHeight + 4 : 0))
       .offset(x: leading ? px : px - 5)
       .help(leading ? "Drag to trim the start" : "Drag to trim the end")
       .gesture(
@@ -819,10 +953,14 @@ struct StudioInspector: View {
         if let index = model.selected, model.timeline.indices.contains(index) {
           selectedZoom(index)
         }
+        if let index = model.selectedClip, model.clips.indices.contains(index) {
+          StudioClipInspector(model: model, index: index)
+        }
         camera
         pointer
         StudioEnvironmentSection(model: model)
         if !model.environmentOn { frame }
+        StudioSoundSection(model: model)
         video
       }
       .padding(16)
@@ -984,7 +1122,8 @@ enum Studio {
     let first = readLine() ?? "{}"
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let window = MainActor.assumeIsolated { StudioWindow(first: first) }
+    let rendering = option("--render", in: arguments) != nil
+    let window = MainActor.assumeIsolated { StudioWindow(first: first, playsMix: !rendering) }
     if let path = option("--render", in: arguments) {
       let at = option("--at", in: arguments).flatMap(Double.init)
       MainActor.assumeIsolated {
@@ -1009,8 +1148,9 @@ final class StudioWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var monitor: Any?
   private lazy var keys = HelperWindowKeys(window: { [weak self] in self?.window })
 
-  init(first: String) {
+  init(first: String, playsMix: Bool = true) {
     super.init()
+    model.playsMix = playsMix
     model.load(first)
   }
 
@@ -1055,7 +1195,9 @@ final class StudioWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     switch (flags, key, event.keyCode) {
     case (.command, "z", _): model.request("undo"); return true
     case ([.command, .shift], "z", _): model.request("redo"); return true
-    case ([], _, 51), ([], _, 117): model.removeSelected(); return true
+    case ([], _, 51), ([], _, 117):
+      if model.selectedClip != nil { model.removeSelectedClip() } else { model.removeSelected() }
+      return true
     case (_, _, 123): model.step(flags.contains(.shift) ? -1000 : -1000 / 30); return true
     case (_, _, 124): model.step(flags.contains(.shift) ? 1000 : 1000 / 30); return true
     default: return false
@@ -1083,7 +1225,9 @@ final class StudioWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     model.seek(at)
     model.renderStill(at: at)
     let window = makeWindow()
-    window.setFrame(NSRect(x: 0, y: 0, width: 1240, height: 800), display: false)
+    // A taller window shows more of the inspector, for checking its lower sections.
+    let height = ProcessInfo.processInfo.environment["SCRAWL_STUDIO_RENDER_HEIGHT"].flatMap(Double.init) ?? 800
+    window.setFrame(NSRect(x: 0, y: 0, width: 1240, height: height), display: false)
     window.layoutIfNeeded()
     try? await Task.sleep(for: .milliseconds(150))
     guard let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }

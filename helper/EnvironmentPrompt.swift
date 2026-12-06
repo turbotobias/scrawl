@@ -16,12 +16,17 @@ enum EnvironmentPrompt {
           let prompt = input["prompt"] as? String,
           let properties = input["properties"] as? [[String: Any]]
     else { return ["error": "Unreadable input"] }
-    let current = (input["environment"]).flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) }
+    let current = (input["current"] ?? input["environment"]).flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) }
       .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
     let presets = input["presets"] as? [String] ?? []
+    let about = input["instructions"] as? String ?? """
+      You set up the 3D scene around a screen recording in a video editor: the device the \
+      recording plays on, where it stands, the camera, the light, the world around it and the \
+      finish.
+      """
     #if canImport(FoundationModels)
     if #available(macOS 26, *) {
-      return await ask(prompt: prompt, current: current, properties: properties, presets: presets)
+      return await ask(prompt: prompt, about: about, current: current, properties: properties, presets: presets)
     }
     #endif
     return ["error": "The on-device model needs macOS 26 with Apple Intelligence"]
@@ -29,7 +34,7 @@ enum EnvironmentPrompt {
 
   #if canImport(FoundationModels)
   @available(macOS 26, *)
-  static func ask(prompt: String, current: String, properties: [[String: Any]], presets: [String]) async -> [String: Any] {
+  static func ask(prompt: String, about: String, current: String, properties: [[String: Any]], presets: [String]) async -> [String: Any] {
     switch SystemLanguageModel.default.availability {
     case .available: break
     case .unavailable(.appleIntelligenceNotEnabled): return ["error": "Apple Intelligence is off"]
@@ -39,9 +44,7 @@ enum EnvironmentPrompt {
     do {
       let schema = try GenerationSchema(root: root(properties: properties, presets: presets), dependencies: [])
       let session = LanguageModelSession(instructions: """
-        You set up the 3D scene around a screen recording in a video editor: the device the \
-        recording plays on, where it stands, the camera, the light, the world around it and the \
-        finish. Answer a request with only the settings it asks to change; leave out everything \
+        \(about) Answer a request with only the settings it asks to change; leave out everything \
         else. Colours are #rrggbb. The settings now: \(current)
         """)
       let response = try await session.respond(to: prompt, schema: schema, includeSchemaInPrompt: true)
