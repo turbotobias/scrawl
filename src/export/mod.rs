@@ -117,6 +117,9 @@ pub struct Plan {
     pub cursor: Option<CursorPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame: Option<FramePlan>,
+    /// The 3D world around the picture (Studio's environment), in place of `frame`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<crate::studio::environment::EnvironmentPlan>,
 }
 
 /// The drawn pointer (`studio::cursor::frames`).
@@ -412,7 +415,11 @@ pub fn build(
         30.0
     };
     let studio = options.studio.as_ref();
+    let environment = studio
+        .map(|doc| doc.settings.environment)
+        .filter(|env| env.on);
     let (width, height) = match studio {
+        Some(doc) if environment.is_some() => doc.settings.output.size(crop_px.0, crop_px.1),
         Some(doc) => {
             doc.settings
                 .output
@@ -437,8 +444,9 @@ pub fn build(
             (a.min(b.saturating_sub(100)), b)
         });
 
-    // The picture inset on its wallpaper.
+    // The picture inset on its wallpaper (unless it's in an environment).
     let frame = studio
+        .filter(|_| environment.is_none())
         .map(|doc| doc.settings.background)
         .filter(|b| b.padding > 0.001)
         .map(|b| {
@@ -456,11 +464,15 @@ pub fn build(
                 colors: b.wallpaper.colors(),
             }
         });
-    let picture = frame
-        .as_ref()
-        .map_or((f64::from(width), f64::from(height)), |f| {
-            (f.inset[2], f.inset[3])
-        });
+    // In an environment the picture is the screen's texture: the crop's shape.
+    let environment_picture = environment.map(|env| {
+        crate::studio::environment::picture_size(crop_px, (width, height), env.camera.zooms)
+    });
+    let picture = match (environment_picture, frame.as_ref()) {
+        (Some([w, h]), _) => (f64::from(w), f64::from(h)),
+        (None, Some(f)) => (f.inset[2], f.inset[3]),
+        (None, None) => (f64::from(width), f64::from(height)),
+    };
 
     let track = studio.and(source.track.as_ref());
     let focuses = focuses(bundle);
@@ -488,6 +500,14 @@ pub fn build(
         }
         None if options.zoom => (Some(camera::plan(&input)), Vec::new()),
         None => (None, Vec::new()),
+    };
+    // Each zoom shared with the 3D camera, which flies in for its part.
+    let mut keys = keys;
+    let deep_zooms = match (environment, keys.as_mut()) {
+        (Some(env), Some(keys)) => {
+            crate::studio::environment::split_zooms(keys, crop, env.camera.zooms)
+        }
+        _ => Vec::new(),
     };
     let camera_moves = keys
         .as_ref()
@@ -549,6 +569,16 @@ pub fn build(
         }
         None => (None, 0, 0),
     };
+    let environment = environment.zip(environment_picture).map(|(env, picture)| {
+        crate::studio::environment::plan(
+            &env,
+            picture,
+            width as f32 / height.max(1) as f32,
+            start_ms,
+            end_ms,
+            &|t| crate::studio::environment::zoom_between(&deep_zooms, t),
+        )
+    });
     Ok(Built {
         plan: Plan {
             video: source.video.clone(),
@@ -568,6 +598,7 @@ pub fn build(
             ink,
             cursor,
             frame,
+            environment,
         },
         crop,
         camera_moves,
@@ -616,6 +647,37 @@ pub fn export(
         camera_moves: built.camera_moves,
         bytes: done.bytes,
     })
+}
+
+/// The finished frame at `at_ms` (video clock; the trim's start when absent) as a PNG: what the
+/// export shows then, environment and all.
+pub fn still(
+    dir: &Path,
+    bundle: &ScrawlBundle,
+    options: &Options,
+    at_ms: Option<u64>,
+    png: &Path,
+) -> Result<()> {
+    let source = Source::open(dir, bundle)?;
+    let built = build(&source, bundle, options, png)?;
+    let at = at_ms.unwrap_or(built.plan.start_ms);
+    let plan_path =
+        std::env::temp_dir().join(format!("scrawl-still-{}.json", crate::make_bundle_id()));
+    std::fs::write(&plan_path, serde_json::to_vec(&built.plan)?)?;
+    let at = at.to_string();
+    let result: Result<serde_json::Value> = crate::helper::run_json(
+        &[
+            std::ffi::OsStr::new("still"),
+            plan_path.as_os_str(),
+            std::ffi::OsStr::new("--at"),
+            std::ffi::OsStr::new(&at),
+            std::ffi::OsStr::new("--out"),
+            png.as_os_str(),
+        ],
+        std::time::Duration::from_secs(90),
+    );
+    let _ = std::fs::remove_file(&plan_path);
+    result.map(|_| ())
 }
 
 fn wav_duration_ms(path: &Path) -> Result<u64> {

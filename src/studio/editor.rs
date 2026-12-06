@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use super::environment::{self, Environment};
 use super::{Doc, Op, Placed, Wallpaper};
 use crate::export;
 use crate::model::{InteractionEvent, ScrawlBundle};
@@ -65,6 +66,7 @@ impl Session {
             anyhow::anyhow!("Studio couldn't plan the camera for that ({why})")
         })??;
         self.timeline = built.zooms;
+        let presets = environment::all_presets(&environment::user_presets_path());
         Ok(json!({
             "doc": self.doc,
             "plan": built.plan,
@@ -72,8 +74,147 @@ impl Session {
             "canUndo": !self.undo.is_empty(),
             "canRedo": !self.redo.is_empty(),
             "readingLayout": self.source.reading_layout(),
+            "presets": presets_json(&presets),
+            "preset": environment::preset_name(&self.doc.settings.environment, &presets),
         }))
     }
+}
+
+/// The presets for the window: name, whose, and the colours its tile shows.
+fn presets_json(presets: &[environment::Preset]) -> Value {
+    let flat = std::iter::once(json!({
+        "name": environment::FLAT,
+        "builtIn": true,
+        "colors": Wallpaper::Dusk.colors().map(|c| super::environment::Rgb(c).to_hex()),
+    }));
+    Value::Array(
+        flat.chain(presets.iter().map(|p| {
+            let w = &p.environment.world;
+            json!({
+                "name": p.name,
+                "builtIn": p.built_in,
+                "colors": [w.top, w.bottom, if w.floor_on { w.floor } else { w.bottom }],
+                "device": p.environment.device.kind,
+            })
+        }))
+        .collect(),
+    )
+}
+
+/// What a description did, for the window and the command line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Description {
+    pub environment: Environment,
+    pub understood: Vec<String>,
+    pub unknown: Vec<String>,
+    /// Read by the on-device model rather than the word list.
+    pub by_model: bool,
+}
+
+impl Description {
+    pub fn json(&self) -> Value {
+        json!({
+            "understood": self.understood,
+            "unknown": self.unknown,
+            "by": if self.by_model { "model" } else { "words" },
+        })
+    }
+
+    pub fn line(&self) -> String {
+        let mut line = if self.understood.is_empty() {
+            "Nothing to change".to_owned()
+        } else {
+            self.understood.join(" · ")
+        };
+        if self.by_model {
+            line = format!("{line} (on-device model)");
+        }
+        if !self.unknown.is_empty() {
+            line = format!("{line}; not understood: {}", self.unknown.join(", "));
+        }
+        line
+    }
+}
+
+/// `text` read into the environment: the word list first, and when it leaves words it can't
+/// place, the on-device model (when this Mac has it).
+pub fn describe(text: &str, current: &Environment) -> Description {
+    let presets = environment::all_presets(&environment::user_presets_path());
+    let words = super::describe::describe(text, current, &presets);
+    let local = Description {
+        environment: words.environment,
+        understood: words.understood,
+        unknown: words.unknown,
+        by_model: false,
+    };
+    if local.unknown.is_empty() {
+        return local;
+    }
+    let input = json!({
+        "prompt": text,
+        "environment": current,
+        "properties": environment::schema(),
+    });
+    match crate::helper::describe_environment(&input) {
+        Ok(changes) => {
+            // The model's changes go over what the words already did (it read them too, so where
+            // both set something, its reading wins).
+            let mut environment = local.environment;
+            let mut understood = local.understood.clone();
+            environment.on = true;
+            let changed = environment.merge(&changes);
+            if changed.is_empty() && environment == local.environment {
+                return local;
+            }
+            understood.extend(changed.iter().map(|p| (*p).to_owned()));
+            Description {
+                environment,
+                understood,
+                unknown: Vec::new(),
+                by_model: true,
+            }
+        }
+        Err(error) => {
+            crate::capture::scrawl_log(format!("Studio describe: on-device model: {error:#}"));
+            local
+        }
+    }
+}
+
+/// The finished frame at `at_ms` as a PNG, with the capture's Studio settings.
+pub fn still(bundle: &Path, at_ms: Option<u64>, png: &Path) -> Result<()> {
+    let (dir, loaded) = crate::handoff::load_bundle(bundle)?;
+    let options = export::Options {
+        studio: Some(Doc::load(&dir)),
+        ..Default::default()
+    };
+    export::still(&dir, &loaded, &options, at_ms, png)
+}
+
+/// Applies a preset or a description to a capture's `studio.json` without the window (`scrawl
+/// studio --preset`, `--describe`). Returns what changed, as a line.
+pub fn change(bundle: &Path, preset: Option<&str>, text: Option<&str>) -> Result<String> {
+    let (dir, _) = crate::handoff::load_bundle(bundle)?;
+    let mut doc = Doc::load(&dir);
+    let mut lines = Vec::new();
+    if let Some(name) = preset {
+        let environment = environment::apply_preset(
+            &doc.settings.environment,
+            name,
+            &environment::user_presets_path(),
+        )
+        .with_context(|| format!("No preset named {name:?}"))?;
+        doc.settings.environment = environment;
+        lines.push(format!("Preset: {name}"));
+    }
+    if let Some(text) = text {
+        let described = describe(text, &doc.settings.environment);
+        doc.settings.environment = described.environment;
+        lines.push(described.line());
+    }
+    doc.save(&dir)?;
+    lines.push(format!("Saved {}", dir.join(super::FILE).display()));
+    Ok(lines.join("\n"))
 }
 
 /// Where the pointer was at `t` (video clock).
@@ -98,8 +239,43 @@ fn pointer_at(source: &export::Source, bundle: &ScrawlBundle, t: u64) -> Option<
 }
 
 impl Session {
+    /// A new environment as one step to undo (never joined with a slider drag).
+    fn set_environment(&mut self, environment: Environment) -> bool {
+        let mut settings = self.doc.settings;
+        settings.environment = environment;
+        self.last_settings = None;
+        let changed = self.apply(&Op::Settings { settings });
+        self.last_settings = None;
+        changed
+    }
+
     fn apply(&mut self, op: &Op) -> bool {
         match op {
+            Op::Preset { name } => {
+                let user = environment::user_presets_path();
+                match environment::apply_preset(&self.doc.settings.environment, name, &user) {
+                    Some(environment) => self.set_environment(environment),
+                    None => false,
+                }
+            }
+            Op::SavePreset { name } => {
+                let path = environment::user_presets_path();
+                if let Err(error) =
+                    environment::save_user_preset(&path, name, &self.doc.settings.environment)
+                {
+                    crate::capture::scrawl_log(format!("Studio: preset not saved: {error:#}"));
+                }
+                false
+            }
+            Op::DeletePreset { name } => {
+                let path = environment::user_presets_path();
+                if let Err(error) = environment::delete_user_preset(&path, name) {
+                    crate::capture::scrawl_log(format!("Studio: preset not deleted: {error:#}"));
+                }
+                false
+            }
+            // Read on its own thread (`run`), then applied as `set_environment`.
+            Op::Describe { .. } => false,
             Op::Undo => {
                 let Some(previous) = self.undo.pop() else {
                     return false;
@@ -239,6 +415,43 @@ fn export_in_background(
     }
 }
 
+/// Sends the state after a change (saving it when `changed`), with `described` when a
+/// description made it.
+fn answer(session: &mut Session, pipe: &Pipe, changed: bool, described: Option<Value>) {
+    match session.state() {
+        Ok(state) => {
+            if changed && let Err(error) = session.doc.save(&session.dir) {
+                crate::capture::scrawl_log(format!("Studio: could not save: {error:#}"));
+            }
+            let mut message = json!({ "state": state });
+            if let Some(described) = described {
+                message["described"] = described;
+            }
+            send(pipe, &message);
+        }
+        Err(error) => send(pipe, &json!({ "error": format!("{error:#}") })),
+    }
+}
+
+/// `answer`, but a change the plan can't be built for is undone first.
+fn answer_or_undo(session: &mut Session, pipe: &Pipe, op: &Op, before: Doc, changed: bool) {
+    match session.state() {
+        Ok(_) => answer(session, pipe, changed, None),
+        Err(error) if changed => {
+            // Keep the window on the last settings that worked, and never save the ones that
+            // didn't (or the capture wouldn't open in Studio again).
+            crate::capture::scrawl_log(format!("Studio: {op:?} undone: {error:#}"));
+            session.doc = before;
+            let error = format!("{error:#}");
+            match session.state() {
+                Ok(state) => send(pipe, &json!({ "state": state, "error": error })),
+                Err(_) => send(pipe, &json!({ "error": error })),
+            }
+        }
+        Err(error) => send(pipe, &json!({ "error": format!("{error:#}") })),
+    }
+}
+
 /// Opens the editor on a bundle (`latest` works) and runs it until the window closes. `render`
 /// draws the window to a PNG instead (at a video time) and returns. `opened` runs once the
 /// window has what it shows (or the editor gave up).
@@ -318,6 +531,7 @@ fn run(
                 "wallpapers": Wallpaper::ALL.iter().map(|w| json!({
                     "name": w, "colors": w.colors()
                 })).collect::<Vec<_>>(),
+                "environment": environment::schema(),
             },
             "state": state,
         }),
@@ -356,10 +570,10 @@ fn run(
                 continue;
             }
         };
-        let Ok(mut session) = session.lock() else {
-            break;
-        };
         if op == Op::Export {
+            let Ok(session) = session.lock() else {
+                break;
+            };
             export_in_background(
                 &pipe,
                 &exporting,
@@ -369,28 +583,30 @@ fn run(
             );
             continue;
         }
+        if let Op::Describe { text } = &op {
+            // The on-device model can take a few seconds: the window stays live meanwhile.
+            let (session, pipe, text) = (Arc::clone(&session), Arc::clone(&pipe), text.clone());
+            let current = {
+                let Ok(s) = session.lock() else { break };
+                s.doc.settings.environment
+            };
+            std::thread::spawn(move || {
+                let described = describe(&text, &current);
+                crate::capture::scrawl_log(format!("Studio describe: {}", described.line()));
+                let Ok(mut session) = session.lock() else {
+                    return;
+                };
+                let changed = session.set_environment(described.environment);
+                answer(&mut session, &pipe, changed, Some(described.json()));
+            });
+            continue;
+        }
+        let Ok(mut session) = session.lock() else {
+            break;
+        };
         let before = session.doc.clone();
         let changed = session.apply(&op);
-        match session.state() {
-            Ok(state) => {
-                if changed && let Err(error) = session.doc.save(&session.dir) {
-                    crate::capture::scrawl_log(format!("Studio: could not save: {error:#}"));
-                }
-                send(&pipe, &json!({ "state": state }));
-            }
-            Err(error) if changed => {
-                // Keep the window on the last settings that worked, and never save the ones that
-                // didn't (or the capture wouldn't open in Studio again).
-                crate::capture::scrawl_log(format!("Studio: {op:?} undone: {error:#}"));
-                session.doc = before;
-                let error = format!("{error:#}");
-                match session.state() {
-                    Ok(state) => send(&pipe, &json!({ "state": state, "error": error })),
-                    Err(_) => send(&pipe, &json!({ "error": error })),
-                }
-            }
-            Err(error) => send(&pipe, &json!({ "error": format!("{error:#}") })),
-        }
+        answer_or_undo(&mut session, &pipe, &op, before, changed);
     }
     // Let an export in flight finish before the process (the CLI) exits.
     while exporting.load(Ordering::SeqCst) {

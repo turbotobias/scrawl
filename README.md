@@ -837,6 +837,9 @@ still show the pointer.
 ```sh
 scrawl studio latest                       # the editor (also the menu's Open Last Capture in Studio…)
 scrawl export latest --studio --out demo.mp4
+scrawl studio latest --preset "Night desk" # the recording on a laptop in a 3D scene
+scrawl studio latest --describe "a phone on a teal floor, warm light from the left, slow orbit"
+scrawl studio latest --still frame.png --at 4000
 ```
 
 The camera is planned ahead: it holds still while what the pointer goes to stays in view, and when
@@ -852,6 +855,15 @@ drag an edge to resize, double-click to add, ⌫ to remove), the pointer's size,
 effect, the wallpaper, padding, corners and shadow, the trim, and the output (source shape, 16:9, 9:16
 or square, 1080p to 4K, 60 or 30 fps). ⌘Z undoes. Edits are saved in the bundle's `studio.json`;
 changing a setting regenerates the automatic zooms but keeps the ones you placed.
+
+**Environment.** Instead of the flat wallpaper, the recording can play on the screen of a device (a
+card, laptop, display, phone or tablet) standing in a lit 3D scene: a backdrop, a floor that reflects
+and takes the shadow, the screen's light on what's near it, fog, a grid, particles, depth of field,
+bloom, vignette and grain, and a camera that drifts, orbits, pushes in or rises, and flies in toward
+the screen for the zooms. Pick a preset (Studio, Night desk, Neon, Gallery, Sunset, Deep space, Paper,
+Blueprint, Phone hero), describe what you want in words, or change any of its forty properties; drag
+the preview to turn the camera. Save the result as your own preset. A description is read by Scrawl's
+own word list, and the words it doesn't know by Apple's on-device model, when the Mac has one.
 
 ## Keeping captures small
 

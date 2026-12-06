@@ -11,9 +11,15 @@
 //! deleted or added, the trim) is kept in `studio.json` beside the bundle and survives a change of
 //! settings. Rust decides the whole picture (`export::build`), and the helper renders the same
 //! plan for the editor's live preview (`scrawl studio`) and for the export.
+//!
+//! The environment (`environment`) is one more layer: the picture on a device in a lit 3D world
+//! with its own camera, in place of the flat frame while it's on. Presets name whole
+//! environments, and a description in words changes one (`describe`, else the on-device model).
 
 pub mod cursor;
+pub mod describe;
 pub mod editor;
+pub mod environment;
 pub mod record;
 
 use std::path::Path;
@@ -181,6 +187,8 @@ pub struct Settings {
     pub zoom_out_on_scroll: bool,
     pub cursor: cursor::Style,
     pub background: Background,
+    /// The world around the picture, in place of `background` while on.
+    pub environment: environment::Environment,
     pub output: Output,
 }
 
@@ -197,6 +205,7 @@ impl Default for Settings {
             zoom_out_on_scroll: true,
             cursor: cursor::Style::default(),
             background: Background::default(),
+            environment: environment::Environment::default(),
             output: Output::default(),
         }
     }
@@ -274,6 +283,21 @@ pub enum Op {
         start: u64,
         end: u64,
     },
+    /// A preset's environment (`Flat`: the environment off).
+    Preset {
+        name: String,
+    },
+    /// The environment as it is, saved as the person's preset `name`.
+    SavePreset {
+        name: String,
+    },
+    DeletePreset {
+        name: String,
+    },
+    /// The environment changed as `text` says.
+    Describe {
+        text: String,
+    },
     ResetAll,
     Undo,
     Redo,
@@ -335,7 +359,19 @@ impl Doc {
     ) -> bool {
         let before = self.clone();
         match *op {
-            Op::Settings { settings } => self.settings = settings,
+            Op::Settings { mut settings } => {
+                // A new kind of device comes with its own shape (bezel, depth, corners, gloss).
+                let kind = settings.environment.device.kind;
+                if kind != self.settings.environment.device.kind {
+                    settings.environment.set_device(kind);
+                }
+                self.settings = settings;
+            }
+            // The editor resolves these into settings (`studio::editor`).
+            Op::Preset { .. }
+            | Op::SavePreset { .. }
+            | Op::DeletePreset { .. }
+            | Op::Describe { .. } => return false,
             Op::Zoom {
                 index,
                 start,
@@ -415,6 +451,24 @@ impl Doc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_kind_of_device_comes_with_its_shape() {
+        use environment::{DeviceKind, Environment};
+        let mut doc = Doc::default();
+        let mut settings = doc.settings;
+        settings.environment.on = true;
+        settings.environment.device.kind = DeviceKind::Phone;
+        assert!(doc.apply(&Op::Settings { settings }, &[], 10_000, |_| None));
+        let mut phone = Environment::default();
+        phone.set_device(DeviceKind::Phone);
+        assert_eq!(doc.settings.environment.device, phone.device);
+        // The same kind keeps a bezel set by hand.
+        let mut settings = doc.settings;
+        settings.environment.device.bezel = 0.1;
+        doc.apply(&Op::Settings { settings }, &[], 10_000, |_| None);
+        assert_eq!(doc.settings.environment.device.bezel, 0.1);
+    }
 
     fn auto(start: u64, anchor: u64) -> Zoom {
         Zoom {

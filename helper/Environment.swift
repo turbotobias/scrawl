@@ -1,0 +1,686 @@
+import CoreImage
+import CoreImage.CIFilterBuiltins
+import Foundation
+import Metal
+import simd
+
+// Studio's environment: the picture (the camera's view of the recording, with the ink and the
+// pointer) on the screen of a device standing in a lit 3D scene.
+//
+// Rust (src/studio/environment.rs) decides the scene: the device as rounded boxes, the screen on
+// one of them, the lights, the world, the particles and a camera key every 1/30 s. This renders
+// it: the picture into a mipmapped texture, then one Metal compute pass that ray-traces the boxes
+// (signed distances inside each box's bounds) and the floor plane, with soft shadows, ambient
+// occlusion, a floor that reflects, the screen's light on what's near it, a grid, fog and
+// particles; a few samples a pixel. Core Image finishes it: depth of field from the pass's
+// blur mask, bloom, vignette and grain. Everything is linear light until the output.
+
+extension ExportPlan {
+  struct Environment: Decodable {
+    var picture: [Int]
+    var parts: [Part]
+    var screen: Screen
+    /// `[t, eye x y z, target x y z, vertical fov°]`, t on the video clock (ms).
+    var keys: [[Double]]
+    var light: Light
+    var world: World
+    var particles: Particles
+    var finish: Finish
+
+    struct Part: Decodable {
+      var center: [Float]
+      /// Its x, y and z directions.
+      var axes: [[Float]]
+      var half: [Float]
+      var radius: Float
+      var bevel: Float
+      var color: [Float]
+      var rough: Float
+      var metal: Float
+    }
+    struct Screen: Decodable {
+      var part: Int
+      var center: [Float]
+      var x: [Float]
+      var y: [Float]
+      var half: [Float]
+      var radius: Float
+      var gloss: Float
+    }
+    struct Light: Decodable {
+      var key: [Float], keyColor: [Float]
+      var fill: [Float], fillColor: [Float]
+      var rim: [Float], rimColor: [Float]
+      var sky: [Float], ground: [Float]
+      var glow: Float
+      var softness: Float
+    }
+    struct World: Decodable {
+      var top: [Float], bottom: [Float]
+      var floor: [Float]?
+      var reflect: Float
+      var rough: Float
+      var grid: Float
+      var gridColor: [Float]
+      var fog: Float
+    }
+    struct Particles: Decodable {
+      var count: Int
+      var color: [Float]
+      var size: Float
+      var center: [Float]
+      var half: [Float]
+    }
+    struct Finish: Decodable {
+      var exposure: Float
+      var bloom: Float
+      var vignette: Float
+      var grain: Float
+      var focus: Float
+    }
+  }
+}
+
+/// Renders one environment frame around a picture. Safe to call from several threads (the
+/// preview's compositor): the GPU work is one at a time, and each frame gets its own output.
+final class EnvironmentRenderer: @unchecked Sendable {
+  let scene: ExportPlan.Environment
+  let width: Int, height: Int
+  let pictureW: Int, pictureH: Int
+  let samples: Int
+  private let gpu: EnvironmentGPU
+  private let lock = NSLock()
+  private var pictureTexture: MTLTexture?
+  static let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+
+  init?(scene: ExportPlan.Environment, width: Int, height: Int, pictureW: Int, pictureH: Int, samples: Int) {
+    guard let gpu = EnvironmentGPU.shared else { return nil }
+    self.scene = scene
+    self.gpu = gpu
+    self.width = max(2, width)
+    self.height = max(2, height)
+    self.pictureW = max(2, pictureW)
+    self.pictureH = max(2, pictureH)
+    self.samples = samples
+  }
+
+  /// The camera key at `ms`, between keys.
+  func camera(at ms: Double) -> (eye: SIMD3<Float>, target: SIMD3<Float>, fov: Float) {
+    let keys = scene.keys
+    func at(_ k: [Double]) -> (SIMD3<Float>, SIMD3<Float>, Float) {
+      (SIMD3(Float(k[1]), Float(k[2]), Float(k[3])), SIMD3(Float(k[4]), Float(k[5]), Float(k[6])), Float(k[7]))
+    }
+    guard let first = keys.first, first.count >= 8 else {
+      return (SIMD3(0, 0.6, 4), SIMD3(0, 0.6, 0), 28)
+    }
+    if ms <= first[0] { return at(first) }
+    var lo = 0, hi = keys.count - 1
+    if ms >= keys[hi][0] { return at(keys[hi]) }
+    while lo < hi - 1 {
+      let mid = (lo + hi) / 2
+      if keys[mid][0] <= ms { lo = mid } else { hi = mid }
+    }
+    let (a, b) = (at(keys[lo]), at(keys[hi]))
+    let f = Float((ms - keys[lo][0]) / max(1e-6, keys[hi][0] - keys[lo][0]))
+    return (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f, a.2 + (b.2 - a.2) * f)
+  }
+
+  /// The finished frame (Core Image, y up, `width` × `height`), or nil when the GPU fails.
+  func render(picture: CIImage, ms: Double) -> CIImage? {
+    let pixelFormat = MTLPixelFormat.rgba16Float
+    let outDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: width, height: height, mipmapped: false)
+    outDescriptor.usage = [.shaderWrite, .shaderRead]
+    outDescriptor.storageMode = .private
+    guard let color = gpu.device.makeTexture(descriptor: outDescriptor),
+          let blur = gpu.device.makeTexture(descriptor: outDescriptor)
+    else { return nil }
+
+    lock.lock()
+    defer { lock.unlock() }
+    if pictureTexture == nil {
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: pictureW, height: pictureH, mipmapped: true)
+      descriptor.usage = [.shaderRead, .shaderWrite, .renderTarget]
+      descriptor.storageMode = .private
+      pictureTexture = gpu.device.makeTexture(descriptor: descriptor)
+    }
+    guard let texture = pictureTexture, let commands = gpu.queue.makeCommandBuffer() else { return nil }
+
+    // The picture, top row first (Metal's texture origin is the top left).
+    let destination = CIRenderDestination(mtlTexture: texture, commandBuffer: commands)
+    destination.colorSpace = Self.linear
+    destination.isFlipped = true
+    let fitted = picture
+      .transformed(by: CGAffineTransform(translationX: -picture.extent.minX, y: -picture.extent.minY))
+      .transformed(by: CGAffineTransform(scaleX: Double(pictureW) / max(1, picture.extent.width), y: Double(pictureH) / max(1, picture.extent.height)))
+    guard (try? gpu.ci.startTask(toRender: fitted, from: CGRect(x: 0, y: 0, width: pictureW, height: pictureH), to: destination, at: .zero)) != nil else { return nil }
+    if texture.mipmapLevelCount > 1, let blit = commands.makeBlitCommandEncoder() {
+      blit.generateMipmaps(for: texture)
+      blit.endEncoding()
+    }
+
+    var uniforms = self.uniforms(ms: ms, levels: texture.mipmapLevelCount)
+    guard let encoder = commands.makeComputeCommandEncoder() else { return nil }
+    encoder.setComputePipelineState(gpu.pipeline)
+    encoder.setTexture(texture, index: 0)
+    encoder.setTexture(color, index: 1)
+    encoder.setTexture(blur, index: 2)
+    encoder.setBytes(&uniforms, length: uniforms.count * MemoryLayout<SIMD4<Float>>.stride, index: 0)
+    let group = MTLSize(width: 8, height: 8, depth: 1)
+    encoder.dispatchThreadgroups(MTLSize(width: (width + 7) / 8, height: (height + 7) / 8, depth: 1), threadsPerThreadgroup: group)
+    encoder.endEncoding()
+    commands.commit()
+    commands.waitUntilCompleted()
+    guard commands.status == .completed else { return nil }
+
+    // Row 0 of the pass's textures is the bottom of the frame, as Core Image has it.
+    guard var image = CIImage(mtlTexture: color, options: [.colorSpace: Self.linear]) else { return nil }
+    let rect = CGRect(x: 0, y: 0, width: width, height: height)
+    let short = Double(min(width, height))
+    let finish = scene.finish
+    if finish.focus > 0.01, let mask = CIImage(mtlTexture: blur, options: [.colorSpace: Self.linear]) {
+      image = image.clampedToExtent().applyingFilter("CIMaskedVariableBlur", parameters: [
+        "inputMask": mask.clampedToExtent(),
+        kCIInputRadiusKey: Double(finish.focus) * short * 0.016,
+      ]).cropped(to: rect)
+    }
+    if finish.bloom > 0.01 {
+      let k = Double(finish.bloom) * 2.2
+      let bright = image
+        .applyingFilter("CIColorMatrix", parameters: ["inputBiasVector": CIVector(x: -0.72, y: -0.72, z: -0.72, w: 0)])
+        .applyingFilter("CIColorClamp", parameters: [
+          "inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 0),
+          "inputMaxComponents": CIVector(x: 4, y: 4, z: 4, w: 0),
+        ])
+        .applyingFilter("CIColorMatrix", parameters: [
+          "inputRVector": CIVector(x: k, y: 0, z: 0, w: 0),
+          "inputGVector": CIVector(x: 0, y: k, z: 0, w: 0),
+          "inputBVector": CIVector(x: 0, y: 0, z: k, w: 0),
+          "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+        ])
+      let wide = bright.clampedToExtent().applyingGaussianBlur(sigma: short * 0.03).cropped(to: rect)
+      let near = bright.clampedToExtent().applyingGaussianBlur(sigma: short * 0.008).cropped(to: rect)
+      image = wide.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: image])
+      image = near.applyingFilter("CIAdditionCompositing", parameters: [kCIInputBackgroundImageKey: image])
+    }
+    if finish.vignette > 0.01 {
+      image = image.applyingFilter("CIVignetteEffect", parameters: [
+        kCIInputCenterKey: CIVector(x: Double(width) / 2, y: Double(height) / 2),
+        kCIInputRadiusKey: hypot(Double(width), Double(height)) * 0.42,
+        kCIInputIntensityKey: Double(finish.vignette) * 0.9,
+        "inputFalloff": 0.55,
+      ]).cropped(to: rect)
+    }
+    if finish.grain > 0.01, let noise = EnvironmentGPU.noise {
+      // A new patch of noise each frame, multiplying the light by 1 ± a: grain in the mid-tones
+      // and the highlights, none in the blacks.
+      let frame = (ms / (1000.0 / 30.0)).rounded()
+      let a = Double(finish.grain) * 0.14
+      let grain = noise
+        .transformed(by: CGAffineTransform(translationX: -(frame * 211).truncatingRemainder(dividingBy: 4096).rounded(), y: -(frame * 97).truncatingRemainder(dividingBy: 4096).rounded()))
+        .cropped(to: rect)
+        .applyingFilter("CIColorMatrix", parameters: [
+          "inputRVector": CIVector(x: 2 * a, y: 0, z: 0, w: 0),
+          "inputGVector": CIVector(x: 2 * a, y: 0, z: 0, w: 0),
+          "inputBVector": CIVector(x: 2 * a, y: 0, z: 0, w: 0),
+          "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+          "inputBiasVector": CIVector(x: 1 - a, y: 1 - a, z: 1 - a, w: 1),
+        ])
+      image = grain.applyingFilter("CIMultiplyCompositing", parameters: [kCIInputBackgroundImageKey: image]).cropped(to: rect)
+    }
+    return image.cropped(to: rect)
+  }
+
+  // The layout `environmentShader` reads: float4s, then six for each part from `partsAt`.
+  static let partsAt = 32
+
+  private func uniforms(ms: Double, levels: Int) -> [SIMD4<Float>] {
+    let s = scene
+    func v(_ a: [Float]) -> SIMD3<Float> { SIMD3(a.count > 0 ? a[0] : 0, a.count > 1 ? a[1] : 0, a.count > 2 ? a[2] : 0) }
+    func f4(_ a: SIMD3<Float>, _ w: Float) -> SIMD4<Float> { SIMD4(a.x, a.y, a.z, w) }
+    let cam = camera(at: ms)
+    let forward = simd_normalize(cam.target - cam.eye)
+    var right = simd_cross(forward, SIMD3(0, 1, 0))
+    if simd_length(right) < 1e-4 { right = SIMD3(1, 0, 0) }
+    right = simd_normalize(right)
+    let up = simd_cross(right, forward)
+    let tanHalf = tan(cam.fov.clamped(8, 100) / 2 * .pi / 180)
+    let sx = v(s.screen.x), sy = v(s.screen.y)
+    let normal = simd_normalize(simd_cross(sx, sy))
+    let parts = s.parts.prefix(6)
+    var u = [SIMD4<Float>](repeating: .zero, count: Self.partsAt + parts.count * 6)
+    u[0] = f4(cam.eye, tanHalf)
+    u[1] = f4(forward, Float(width) / Float(height))
+    u[2] = f4(right, Float(width))
+    u[3] = f4(up, Float(height))
+    u[4] = f4(simd_normalize(v(s.light.key)), s.light.softness)
+    u[5] = f4(v(s.light.keyColor), s.light.glow)
+    u[6] = f4(simd_normalize(v(s.light.fill)), Float(parts.count))
+    u[7] = f4(v(s.light.fillColor), Float(samples))
+    u[8] = f4(simd_normalize(v(s.light.rim)), Float(ms / 1000))
+    u[9] = f4(v(s.light.rimColor), s.finish.exposure)
+    u[10] = f4(v(s.light.sky), simd_length(cam.target - cam.eye))
+    u[11] = f4(v(s.light.ground), Float(max(0, levels - 1)))
+    u[12] = f4(v(s.world.top), s.world.fog)
+    u[13] = f4(v(s.world.bottom), s.world.floor == nil ? 0 : 1)
+    u[14] = f4(v(s.world.floor ?? s.world.bottom), s.world.reflect)
+    u[15] = f4(v(s.world.gridColor), s.world.grid)
+    u[16] = f4(v(s.screen.center), s.screen.radius)
+    u[17] = f4(sx, s.screen.half.first ?? 0.8)
+    u[18] = f4(sy, s.screen.half.count > 1 ? s.screen.half[1] : 0.5)
+    u[19] = f4(normal, s.screen.gloss)
+    u[20] = f4(v(s.particles.color), Float(min(400, s.particles.count)))
+    u[21] = f4(v(s.particles.center), s.particles.size)
+    u[22] = f4(v(s.particles.half), s.world.rough)
+    u[23] = SIMD4(Float(s.screen.part), Float(pictureW), Float(pictureH), 0)
+    for (i, part) in parts.enumerated() {
+      let b = Self.partsAt + i * 6
+      let axes = part.axes.count == 3 ? part.axes : [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+      u[b] = f4(v(part.center), part.radius)
+      u[b + 1] = f4(v(axes[0]), part.bevel)
+      u[b + 2] = f4(v(axes[1]), part.rough)
+      u[b + 3] = f4(v(axes[2]), part.metal)
+      u[b + 4] = f4(v(part.half), 0)
+      u[b + 5] = f4(v(part.color), 0)
+    }
+    return u
+  }
+}
+
+private extension Float {
+  func clamped(_ lo: Float, _ hi: Float) -> Float { Swift.min(hi, Swift.max(lo, self)) }
+}
+
+/// The device, queue, Core Image context and compiled pass, made once per process.
+final class EnvironmentGPU: @unchecked Sendable {
+  let device: MTLDevice
+  let queue: MTLCommandQueue
+  let pipeline: MTLComputePipelineState
+  let ci: CIContext
+
+  /// Grey noise, 0–1, tiled without end (Core Image's own generator gives stray bright pixels).
+  static let noise: CIImage? = {
+    let side = 256
+    var generator = SystemRandomNumberGenerator()
+    var bytes = [UInt8](repeating: 255, count: side * side * 4)
+    for i in 0..<(side * side) {
+      let v = UInt8.random(in: 0...255, using: &generator)
+      bytes[i * 4] = v
+      bytes[i * 4 + 1] = v
+      bytes[i * 4 + 2] = v
+    }
+    let tile = CIImage(bitmapData: Data(bytes), bytesPerRow: side * 4, size: CGSize(width: side, height: side), format: .RGBA8, colorSpace: nil)
+    let tiled = CIFilter.affineTile()
+    tiled.inputImage = tile
+    tiled.transform = .identity
+    return tiled.outputImage
+  }()
+
+  static let shared: EnvironmentGPU? = {
+    do {
+      return try EnvironmentGPU()
+    } catch {
+      FileHandle.standardError.write(Data("environment: \(error)\n".utf8))
+      return nil
+    }
+  }()
+
+  private init() throws {
+    guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+      throw HelperError("No Metal device")
+    }
+    let library = try device.makeLibrary(source: environmentShader, options: nil)
+    guard let function = library.makeFunction(name: "environment") else { throw HelperError("The environment pass is missing") }
+    self.device = device
+    self.queue = queue
+    pipeline = try device.makeComputePipelineState(function: function)
+    ci = CIContext(mtlCommandQueue: queue, options: [
+      .cacheIntermediates: false,
+      .workingColorSpace: EnvironmentRenderer.linear,
+      .workingFormat: CIFormat.RGBAh,
+    ])
+  }
+}
+
+// The pass. World units: the screen is 1 tall, y up, the floor at y = 0.
+private let environmentShader = """
+#include <metal_stdlib>
+using namespace metal;
+
+constant int PARTS = 32;
+constant float FAR = 60.0;
+
+struct Part { float3 c, ax, ay, az, h, col; float r, bevel, rough, metal; };
+
+static Part getPart(constant float4 *u, int i) {
+  int b = PARTS + i * 6;
+  Part p;
+  p.c = u[b].xyz; p.r = u[b].w;
+  p.ax = u[b + 1].xyz; p.bevel = u[b + 1].w;
+  p.ay = u[b + 2].xyz; p.rough = u[b + 2].w;
+  p.az = u[b + 3].xyz; p.metal = u[b + 3].w;
+  p.h = u[b + 4].xyz;
+  p.col = u[b + 5].xyz;
+  return p;
+}
+
+static float3 toLocal(Part p, float3 w) {
+  float3 d = w - p.c;
+  return float3(dot(d, p.ax), dot(d, p.ay), dot(d, p.az));
+}
+
+// A box with rounded corners in its x-y and rounded edges (`bevel`).
+static float sdPart(Part p, float3 w) {
+  float3 q = toLocal(p, w);
+  float bevel = min(p.bevel, p.h.z * 0.95);
+  float r = max(p.r, bevel);
+  float2 q2 = abs(q.xy) - (p.h.xy - r);
+  float d2 = length(max(q2, 0.0)) + min(max(q2.x, q2.y), 0.0) - (r - bevel);
+  float2 e = float2(d2, abs(q.z) - (p.h.z - bevel));
+  return min(max(e.x, e.y), 0.0) + length(max(e, 0.0)) - bevel;
+}
+
+static float sdScene(constant float4 *u, float3 w) {
+  int n = int(u[6].w);
+  float d = 1e5;
+  for (int i = 0; i < n; i++) d = min(d, sdPart(getPart(u, i), w));
+  return d;
+}
+
+// Where the ray is inside the part's box grown by `pad`.
+static bool slab(Part p, float3 ro, float3 rd, float pad, thread float &t0, thread float &t1) {
+  float3 o = toLocal(p, ro);
+  float3 d = float3(dot(rd, p.ax), dot(rd, p.ay), dot(rd, p.az));
+  d = select(d, float3(1e-7), abs(d) < 1e-7);
+  float3 inv = 1.0 / d;
+  float3 h = p.h + pad;
+  float3 a = (-h - o) * inv, b = (h - o) * inv;
+  float3 lo = min(a, b), hi = max(a, b);
+  t0 = max(max(lo.x, lo.y), lo.z);
+  t1 = min(min(hi.x, hi.y), hi.z);
+  return t1 > max(t0, 0.0);
+}
+
+static float trace(constant float4 *u, float3 ro, float3 rd, float tmax, thread int &hit) {
+  int n = int(u[6].w);
+  float best = tmax;
+  hit = -1;
+  for (int i = 0; i < n; i++) {
+    Part p = getPart(u, i);
+    float t0, t1;
+    if (!slab(p, ro, rd, 0.01, t0, t1)) continue;
+    float t = max(t0, 0.0);
+    if (t >= best) continue;
+    t1 = min(t1, best);
+    for (int s = 0; s < 96 && t < t1; s++) {
+      float d = sdPart(p, ro + rd * t);
+      if (d < 0.00015 * max(1.0, t)) {
+        best = t;
+        hit = i;
+        break;
+      }
+      t += d;
+    }
+  }
+  return best;
+}
+
+static float3 partNormal(Part p, float3 w) {
+  const float e = 0.0004;
+  const float2 k = float2(1.0, -1.0);
+  return normalize(k.xyy * sdPart(p, w + k.xyy * e) + k.yyx * sdPart(p, w + k.yyx * e) +
+                   k.yxy * sdPart(p, w + k.yxy * e) + k.xxx * sdPart(p, w + k.xxx * e));
+}
+
+static float softShadow(constant float4 *u, float3 ro, float3 rd, float k) {
+  int n = int(u[6].w);
+  float res = 1.0;
+  for (int i = 0; i < n; i++) {
+    Part p = getPart(u, i);
+    float t0, t1;
+    if (!slab(p, ro, rd, 0.4, t0, t1)) continue;
+    float t = max(t0, 0.004);
+    for (int s = 0; s < 48 && t < t1; s++) {
+      float h = sdPart(p, ro + rd * t);
+      res = min(res, k * h / t);
+      if (res < 0.002) return 0.0;
+      t += clamp(h, 0.004, 0.12);
+    }
+  }
+  res = clamp(res, 0.0, 1.0);
+  return res * res * (3.0 - 2.0 * res);
+}
+
+static float occlusion(constant float4 *u, float3 p, float3 n, float scale) {
+  float occ = 0.0, w = 1.0;
+  for (int i = 1; i <= 5; i++) {
+    float h = scale * float(i);
+    occ += max(0.0, h - sdScene(u, p + n * h)) * w;
+    w *= 0.6;
+  }
+  return clamp(1.0 - occ / (scale * 2.2), 0.0, 1.0);
+}
+
+static float3 sky(constant float4 *u, float3 rd) {
+  return mix(u[13].xyz, u[12].xyz, smoothstep(-0.2, 0.75, rd.y));
+}
+
+// What a shiny surface sees: the backdrop, and the lit floor below the horizon.
+static float3 surroundings(constant float4 *u, float3 r) {
+  float3 s = sky(u, r);
+  if (u[13].w > 0.5) {
+    float3 lit = u[14].xyz * (u[10].xyz + u[5].xyz * max(0.0, u[4].y));
+    s = mix(s, lit, smoothstep(0.02, -0.15, r.y));
+  }
+  return s;
+}
+
+static float2 screenLocal(constant float4 *u, float3 p) {
+  float3 d = p - u[16].xyz;
+  return float2(dot(d, u[17].xyz), dot(d, u[18].xyz));
+}
+
+static float2 screenUV(constant float4 *u, float3 p) {
+  float2 q = screenLocal(u, p);
+  return float2(q.x / (2.0 * u[17].w) + 0.5, 0.5 - q.y / (2.0 * u[18].w));
+}
+
+static float sdRect(float2 q, float2 h, float r) {
+  r = min(r, min(h.x, h.y));
+  float2 d = abs(q) - (h - r);
+  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+}
+
+static float3 picture(texture2d<float> pic, float2 uv, float lod) {
+  constexpr sampler s(address::clamp_to_edge, filter::linear, mip_filter::linear);
+  return pic.sample(s, uv, level(lod)).rgb;
+}
+
+// The screen's own light on a surface near it, coloured by the part of the picture facing it.
+static float3 spill(constant float4 *u, texture2d<float> pic, float3 p, float3 n) {
+  float glow = u[5].w;
+  if (glow <= 0.001) return float3(0.0);
+  float3 L = u[16].xyz - p;
+  float d2 = max(dot(L, L), 1e-4);
+  L *= rsqrt(d2);
+  float a = max(0.0, dot(n, L)) * max(0.0, dot(u[19].xyz, -L));
+  if (a <= 0.0) return float3(0.0);
+  float3 c = picture(pic, clamp(screenUV(u, p), 0.0, 1.0), max(0.0, u[11].w - 2.0));
+  float area = 4.0 * u[17].w * u[18].w;
+  return glow * 1.8 * c * a * area / (3.14159 * d2 + area);
+}
+
+static float3 lit(constant float4 *u, texture2d<float> pic, float3 p, float3 n, float3 v,
+                  float3 albedo, float rough, float metal, bool shadows, float occ) {
+  float3 diffuse = albedo * (1.0 - metal);
+  float3 f0 = mix(float3(0.04), albedo, metal);
+  float shadow = shadows ? softShadow(u, p + n * 0.003, u[4].xyz, mix(26.0, 2.5, u[4].w)) : 1.0;
+  float power = exp2(11.0 * (1.0 - rough) + 1.0);
+  float3 dirs[3] = { u[4].xyz, u[6].xyz, u[8].xyz };
+  float3 colors[3] = { u[5].xyz * shadow, u[7].xyz, u[9].xyz };
+  float3 col = float3(0.0);
+  for (int i = 0; i < 3; i++) {
+    float ndl = max(0.0, dot(n, dirs[i]));
+    if (ndl <= 0.0) continue;
+    float3 h = normalize(dirs[i] + v);
+    float3 fres = f0 + (1.0 - f0) * pow(1.0 - max(0.0, dot(h, v)), 5.0);
+    float spec = pow(max(0.0, dot(n, h)), power) * (power + 8.0) / 25.0;
+    col += colors[i] * ndl * (diffuse + fres * spec * 0.35);
+  }
+  col += diffuse * mix(u[11].xyz, u[10].xyz, 0.5 + 0.5 * n.y) * occ;
+  float fv = pow(1.0 - max(0.0, dot(n, v)), 5.0);
+  float3 fr = f0 + (max(float3(1.0 - rough), f0) - f0) * fv;
+  col += surroundings(u, reflect(-v, n)) * fr * occ * (1.0 - rough * 0.6);
+  col += (diffuse + f0) * spill(u, pic, p, n);
+  return col;
+}
+
+static float3 screenColor(constant float4 *u, texture2d<float> pic, float3 p, float3 n, float3 v, float foot) {
+  float cosv = max(0.0, dot(n, v));
+  // Texels under one sample (a pixel holds `spp` of them), widened a little where the screen
+  // turns away.
+  float texels = u[23].z * foot / max(0.3, sqrt(cosv)) / sqrt(max(1.0, u[7].w));
+  float lod = clamp(log2(max(texels, 1e-4)) - 0.25, 0.0, u[11].w);
+  float3 c = picture(pic, screenUV(u, p), lod);
+  float gloss = u[19].w;
+  float fres = gloss * (0.02 + 0.6 * pow(1.0 - cosv, 5.0));
+  float3 h = normalize(u[4].xyz + v);
+  float spec = pow(max(0.0, dot(n, h)), 900.0) * 6.0 * gloss;
+  return c * (1.0 - fres) + surroundings(u, reflect(-v, n)) * fres + u[5].xyz * spec;
+}
+
+static float3 shadeDevice(constant float4 *u, texture2d<float> pic, int i, float3 p, float3 rd, float foot, bool full) {
+  Part part = getPart(u, i);
+  float3 n = partNormal(part, p);
+  float3 v = -rd;
+  float occ = full ? occlusion(u, p + n * 0.001, n, 0.025) : 1.0;
+  float3 col = lit(u, pic, p, n, v, part.col, part.rough, part.metal, full, occ);
+  if (i == int(u[23].x) && dot(n, u[19].xyz) > 0.4) {
+    float sd = sdRect(screenLocal(u, p), float2(u[17].w, u[18].w), u[16].w);
+    float cover = clamp(0.5 - sd / max(foot, 1e-5), 0.0, 1.0);
+    if (cover > 0.0) col = mix(col, screenColor(u, pic, p, n, v, foot), cover);
+  }
+  return col;
+}
+
+static float lines(float2 xz, float foot, float spacing, float width) {
+  float2 f = abs(fract(xz / spacing + 0.5) - 0.5) * spacing;
+  float d = min(f.x, f.y);
+  float aa = max(foot, 1e-4);
+  float sharp = clamp((width + 0.5 * aa - d) / aa, 0.0, 1.0);
+  // Far away a line is thinner than a pixel: its share of the pixel instead.
+  return mix(sharp, min(1.0, 4.0 * width / spacing), smoothstep(width, spacing * 0.5, aa));
+}
+
+static float3 shadeFloor(constant float4 *u, texture2d<float> pic, float3 p, float3 rd, float t, float foot) {
+  float3 n = float3(0.0, 1.0, 0.0);
+  float3 v = -rd;
+  float3 albedo = u[14].xyz;
+  float3 glow = float3(0.0);
+  float grid = u[15].w;
+  if (grid > 0.001) {
+    float g = max(lines(p.xz, foot, 0.25, 0.0025) * 0.6, lines(p.xz, foot, 1.0, 0.004));
+    g *= grid * (1.0 - smoothstep(5.0, 22.0, t));
+    albedo = mix(albedo, u[15].xyz, g * 0.6);
+    glow = u[15].xyz * g * 0.55;
+  }
+  float rough = u[22].w;
+  float occ = occlusion(u, p, n, 0.07);
+  float3 col = lit(u, pic, p, n, v, albedo, 0.9, 0.0, true, occ) + glow;
+  float reflect = u[14].w;
+  if (reflect > 0.001) {
+    float k = reflect * mix(0.55, 1.0, pow(1.0 - max(0.0, v.y), 3.0));
+    float3 r = float3(rd.x, -rd.y, rd.z);
+    int hit;
+    float tr = trace(u, p + n * 0.001, r, 30.0, hit);
+    if (hit >= 0) {
+      float3 seen = shadeDevice(u, pic, hit, p + r * tr, r, foot * (t + tr) / max(t, 1e-3), false);
+      col = mix(col, seen, k * exp(-tr * (0.4 + rough * 6.0)));
+    } else {
+      col = mix(col, sky(u, r) * occ, k * 0.4 * (1.0 - rough * 0.5));
+    }
+  }
+  return col;
+}
+
+static float3 hash3(float n) {
+  return fract(sin(float3(n, n + 1.31, n + 2.77)) * float3(43758.5453, 22578.1459, 19642.349));
+}
+
+static float3 particles(constant float4 *u, float3 ro, float3 rd, float depth, float pixelAngle) {
+  int count = int(u[20].w);
+  if (count <= 0) return float3(0.0);
+  float time = u[8].w;
+  float acc = 0.0;
+  for (int i = 0; i < count; i++) {
+    float3 h = hash3(float(i) * 7.13 + 1.7);
+    float3 pos = u[21].xyz + u[22].xyz * (h * 2.0 - 1.0);
+    pos += float3(sin(time * 0.23 + h.y * 6.283), sin(time * 0.31 + h.z * 6.283), cos(time * 0.19 + h.x * 6.283)) * 0.07;
+    float tp = dot(pos - ro, rd);
+    if (tp < 0.1 || tp > depth) continue;
+    float dd = length(pos - (ro + rd * tp));
+    float size = u[21].w * (0.45 + 1.1 * h.z);
+    float r = max(size, tp * pixelAngle * 0.7);
+    if (dd > r * 3.0) continue;
+    float twinkle = 0.65 + 0.35 * sin(time * (1.3 + h.x * 2.0) + h.y * 40.0);
+    acc += exp(-dd * dd / (r * r)) * (size * size) / (r * r) * twinkle;
+  }
+  return u[20].xyz * acc * 1.4;
+}
+
+static float3 radiance(constant float4 *u, texture2d<float> pic, float3 ro, float3 rd, float pixelAngle, thread float &depth) {
+  bool floorOn = u[13].w > 0.5;
+  float tFloor = (floorOn && rd.y < -1e-5) ? -ro.y / rd.y : FAR;
+  int hit;
+  float t = trace(u, ro, rd, min(tFloor, FAR), hit);
+  float3 col;
+  if (hit >= 0) {
+    depth = t;
+    col = shadeDevice(u, pic, hit, ro + rd * t, rd, t * pixelAngle, true);
+  } else if (tFloor < FAR) {
+    depth = tFloor;
+    col = shadeFloor(u, pic, ro + rd * tFloor, rd, tFloor, tFloor * pixelAngle / max(0.05, -rd.y));
+    col = mix(col, sky(u, rd), smoothstep(8.0, 40.0, tFloor));
+  } else {
+    depth = FAR;
+    col = sky(u, rd);
+  }
+  float fog = u[12].w;
+  if (fog > 0.0) {
+    float beyond = clamp(depth - u[10].w * 0.85, 0.0, 12.0);
+    col = mix(col, mix(u[13].xyz, u[12].xyz, 0.35), 1.0 - exp(-fog * beyond * 0.35));
+  }
+  return col + particles(u, ro, rd, depth, pixelAngle);
+}
+
+kernel void environment(texture2d<float, access::sample> pic [[texture(0)]],
+                        texture2d<float, access::write> color [[texture(1)]],
+                        texture2d<float, access::write> blur [[texture(2)]],
+                        constant float4 *u [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+  float W = u[2].w, H = u[3].w;
+  if (gid.x >= uint(W) || gid.y >= uint(H)) return;
+  float tanHalf = u[0].w, aspect = u[1].w;
+  float3 eye = u[0].xyz, fwd = u[1].xyz, right = u[2].xyz, up = u[3].xyz;
+  int spp = max(1, int(u[7].w));
+  float pixelAngle = 2.0 * tanHalf / H;
+  const float2 rotated[4] = { float2(0.375, 0.125), float2(0.875, 0.375), float2(0.125, 0.625), float2(0.625, 0.875) };
+  float3 acc = float3(0.0);
+  float depth = 0.0;
+  for (int s = 0; s < spp; s++) {
+    float2 j = spp == 1 ? float2(0.5) : (spp == 2 ? (s == 0 ? float2(0.25, 0.25) : float2(0.75, 0.75)) : rotated[s & 3]);
+    // Row 0 is the bottom of the frame.
+    float x = (2.0 * (float(gid.x) + j.x) / W - 1.0) * tanHalf * aspect;
+    float y = (2.0 * (float(gid.y) + j.y) / H - 1.0) * tanHalf;
+    float3 rd = normalize(fwd + right * x + up * y);
+    float d;
+    acc += radiance(u, pic, eye, rd, pixelAngle, d);
+    depth += d;
+  }
+  float3 col = max(acc / float(spp), 0.0) * u[9].w;
+  depth /= float(spp);
+  float focus = u[10].w;
+  float coc = clamp(abs(depth - focus) / max(depth, 1e-3) * 2.2, 0.0, 1.0);
+  color.write(float4(col, 1.0), gid);
+  blur.write(float4(coc, coc, coc, 1.0), gid);
+}
+"""

@@ -930,6 +930,17 @@
       "note": "The experiment hides the pointer in new recordings, keeps its track and shows Open Last Capture in Studio…; scrawl studio [BUNDLE] and scrawl export --studio work on any bundle; without a pointer track the camera follows the recorded cursor and the video keeps its own pointer. Edits are saved in studio.json.",
       "docs": ["README.md#studio", "docs/export-and-retention.md"]
     },
+    {
+      "id": "studio-environment",
+      "group": "export",
+      "name": "Studio environments",
+      "says": "Puts the recording on the screen of a card, laptop, display, phone or tablet in a lit 3D scene (backdrop, reflective floor and shadow, screen glow, fog, grid, particles, depth of field, bloom), with a camera that drifts, orbits or pushes in and flies in for the zooms; nine presets, your own saved presets, every property adjustable, and a description in words (the on-device model reads what the word list doesn't).",
+      "status": "experiment:studio",
+      "platforms": ["mac"],
+      "added": "2026-12-06",
+      "note": "In Studio's Environment section; scrawl studio B --preset NAME | --describe TEXT | --still P.png [--at ms]. Saved presets live in studio-presets.json beside the config.",
+      "docs": ["README.md#studio", "docs/export-and-retention.md"]
+    },
 
     {
       "id": "mac-download",

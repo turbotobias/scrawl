@@ -36,6 +36,8 @@ struct ExportPlan: Decodable {
   var endMs: Int?
   var cursor: Pointer?
   var frame: Frame?
+  /// Studio's 3D surroundings (helper/Environment.swift); the picture is then its screen.
+  var environment: Environment?
 
   /// Studio's drawn pointer: rows `[t, x, y, shape, alpha, scale]`.
   struct Pointer: Decodable {
@@ -124,27 +126,41 @@ struct ExportView {
 }
 
 /// Draws one frame of a plan: the camera's view of the recording, set on its wallpaper with
-/// rounded corners and a shadow, then the ink and the drawn pointer. Export renders it at full
-/// size into the encoder's buffers; Studio's preview at `scale` through AVPlayer.
+/// rounded corners and a shadow (or on the screen of a device in an environment), then the ink
+/// and the drawn pointer. Export renders it at full size into the encoder's buffers; Studio's
+/// preview at `scale` through AVPlayer.
 final class PlanRenderer: @unchecked Sendable {
   let plan: ExportPlan
   let scale: Double
   let width: Double, height: Double
-  /// The picture's rectangle in the output, top-left origin.
+  /// The picture's rectangle: in the output (top-left origin), or with an environment, the whole
+  /// of the screen's texture.
   let inset: CGRect
   let radius: Double
+  let environment: EnvironmentRenderer?
   private let wallpaper: CIImage?
   private let shadow: CIImage?
   private let mask: CIImage?
   private let pointerImages: [CGImage?]
 
-  init(plan: ExportPlan, scale: Double = 1) {
+  init(plan: ExportPlan, scale: Double = 1, preview: Bool = false) {
     self.plan = plan
     self.scale = scale
     width = (Double(plan.width) * scale).rounded()
     height = (Double(plan.height) * scale).rounded()
     let canvas = CGRect(x: 0, y: 0, width: width, height: height)
-    if let frame = plan.frame, frame.inset.count == 4 {
+    if let scene = plan.environment, scene.picture.count == 2 {
+      let (pw, ph) = ((Double(scene.picture[0]) * scale).rounded(), (Double(scene.picture[1]) * scale).rounded())
+      inset = CGRect(x: 0, y: 0, width: max(2, pw), height: max(2, ph))
+      radius = 0
+      wallpaper = nil
+      shadow = nil
+      mask = nil
+      environment = EnvironmentRenderer(scene: scene, width: Int(width), height: Int(height),
+                                        pictureW: Int(inset.width), pictureH: Int(inset.height),
+                                        samples: preview ? 2 : 4)
+    } else if let frame = plan.frame, frame.inset.count == 4 {
+      environment = nil
       inset = CGRect(x: frame.inset[0] * scale, y: frame.inset[1] * scale, width: frame.inset[2] * scale, height: frame.inset[3] * scale)
       radius = frame.radius * scale
       let ciInset = CGRect(x: inset.minX, y: height - inset.maxY, width: inset.width, height: inset.height)
@@ -181,6 +197,7 @@ final class PlanRenderer: @unchecked Sendable {
       }
       wallpaper = gradient
     } else {
+      environment = nil
       inset = canvas
       radius = 0
       wallpaper = nil
@@ -300,17 +317,26 @@ final class PlanRenderer: @unchecked Sendable {
     ctx.restoreGState()
   }
 
-  /// One finished frame as a Core Image image (the preview).
+  /// One finished frame as a Core Image image: the preview, and the export with an environment.
   func frame(source: CIImage, ms: Double) -> CIImage {
+    let flat = flatFrame(source: source, ms: ms)
+    guard plan.environment != nil else { return flat }
+    if let environment, let image = environment.render(picture: flat, ms: ms) { return image }
+    // No GPU: the picture, filling the frame.
+    return flat.transformed(by: CGAffineTransform(scaleX: width / max(1, inset.width), y: height / max(1, inset.height)))
+  }
+
+  /// The picture with the ink and the pointer drawn on it (the whole frame, without an environment).
+  private func flatFrame(source: CIImage, ms: Double) -> CIImage {
     let (sw, sh) = (source.extent.width, source.extent.height)
     var image = picture(source, sourceW: sw, sourceH: sh, ms: ms)
-    let (w, h) = (Int(width), Int(height))
+    let (w, h) = environment == nil ? (Int(width), Int(height)) : (Int(inset.width), Int(inset.height))
     guard plan.cursor != nil || hasInk(at: ms),
           let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
                               bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
     else { return image }
-    ctx.translateBy(x: 0, y: height)
+    ctx.translateBy(x: 0, y: Double(h))
     ctx.scaleBy(x: 1, y: -1)
     ctx.setShouldAntialias(true)
     drawOverlay(ctx, view: view(sourceW: sw, sourceH: sh, ms: ms), ms: ms)
@@ -606,11 +632,16 @@ final class ExportFrames: @unchecked Sendable {
   private func render(source: CVPixelBuffer, into out: CVPixelBuffer, ms: Double) {
     let sw = Double(CVPixelBufferGetWidth(source)), sh = Double(CVPixelBufferGetHeight(source))
     let (ow, oh) = (Double(plan.width), Double(plan.height))
-    let image = renderer.picture(CIImage(cvPixelBuffer: source), sourceW: sw, sourceH: sh, ms: ms)
+    let environment = renderer.plan.environment != nil
+    let image = environment
+      ? renderer.frame(source: CIImage(cvPixelBuffer: source), ms: ms)
+      : renderer.picture(CIImage(cvPixelBuffer: source), sourceW: sw, sourceH: sh, ms: ms)
     ci.render(image, to: out, bounds: CGRect(x: 0, y: 0, width: ow, height: oh), colorSpace: space709)
     CVBufferSetAttachment(out, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
     CVBufferSetAttachment(out, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
     CVBufferSetAttachment(out, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    // With an environment the ink and the pointer are on the screen already.
+    if environment { return }
 
     CVPixelBufferLockBaseAddress(out, [])
     defer { CVPixelBufferUnlockBaseAddress(out, []) }
@@ -628,6 +659,23 @@ final class ExportFrames: @unchecked Sendable {
 
 enum Exporter {
   static func cm(_ ms: Int) -> CMTime { CMTime(value: CMTimeValue(ms), timescale: 1000) }
+
+  /// `still PLAN.json --at MS --out FILE.png`: the finished frame at `ms` (video clock).
+  static func still(plan url: URL, ms: Double, out: URL) async throws {
+    let plan = try JSONDecoder().decode(ExportPlan.self, from: Data(contentsOf: url))
+    let asset = AVURLAsset(url: URL(filePath: plan.video))
+    let generator = AVAssetImageGenerator(asset: asset)
+    generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 10)
+    generator.requestedTimeToleranceAfter = .zero
+    let (cg, _) = try await generator.image(at: CMTime(seconds: ms / 1000, preferredTimescale: 600))
+    let renderer = PlanRenderer(plan: plan)
+    let image = renderer.frame(source: CIImage(cgImage: cg), ms: ms)
+      .cropped(to: CGRect(x: 0, y: 0, width: renderer.width, height: renderer.height))
+    let ci = CIContext(options: [.cacheIntermediates: false])
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    try ci.writePNGRepresentation(of: image, to: out, format: .RGBA8, colorSpace: space)
+    emit(["width": Int(renderer.width), "height": Int(renderer.height), "out": out.path])
+  }
 
   static func run(plan url: URL) async throws {
     let plan = try JSONDecoder().decode(ExportPlan.self, from: Data(contentsOf: url))

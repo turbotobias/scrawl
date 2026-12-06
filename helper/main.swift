@@ -178,6 +178,13 @@ case "shrink":
 case "export":
   guard arguments.count >= 2 else { fail("export needs PLAN.json") }
   runAsync { try await Exporter.run(plan: URL(filePath: arguments[1])) }
+case "still":
+  guard arguments.count >= 2, let out = option("--out", in: arguments) else { fail("still needs PLAN.json --at MS --out FILE.png") }
+  let ms = option("--at", in: arguments).flatMap(Double.init) ?? 0
+  runAsync { try await Exporter.still(plan: URL(filePath: arguments[1]), ms: ms, out: URL(filePath: out)) }
+case "describe-environment":
+  guard arguments.count >= 2 else { fail("describe-environment needs INPUT.json") }
+  runAsync { emit(await EnvironmentPrompt.run(input: URL(filePath: arguments[1]))) }
 case "probe":
   guard arguments.count >= 2 else { fail("probe needs MOVIE") }
   runAsync { emit(try await Media.probe(URL(filePath: arguments[1]))) }

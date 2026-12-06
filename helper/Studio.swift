@@ -11,7 +11,8 @@ import SwiftUI
 // (the same one an export renders), the zooms on the timeline, the settings and the trim. This
 // window plays the recording through that plan (`PlanRenderer`, as AVPlayer's video composition)
 // and sends each change back as one `{"op": ...}` line: `settings`, `zoom`, `addZoom`,
-// `removeZoom`, `resetZoom`, `trim`, `resetAll`, `undo`, `redo`, `export`. With `--render` it
+// `removeZoom`, `resetZoom`, `trim`, `resetAll`, `undo`, `redo`, `export`, and for the 3D
+// environment (StudioEnvironment.swift) `preset`, `savePreset`, `deletePreset`, `describe`. With `--render` it
 // draws the window with the frame at `--at` to a PNG and exits, for checking the layout.
 
 // MARK: - What Scrawl sends
@@ -49,6 +50,8 @@ struct StudioSettings: Codable, Equatable {
   var cursor = StudioPointerStyle()
   var background = StudioBackground()
   var output = StudioOutput()
+  /// Kept as Scrawl sent it; the Environment section changes it by path.
+  var environment: JSONValue = .object([:])
 }
 
 struct StudioZoom: Decodable, Equatable {
@@ -72,6 +75,9 @@ struct StudioState: Decodable {
   var canUndo: Bool
   var canRedo: Bool
   var readingLayout: Bool?
+  var presets: [StudioPreset]?
+  /// The preset the environment is, if it is one.
+  var preset: String?
 }
 
 struct StudioEvent: Hashable {
@@ -148,6 +154,12 @@ final class StudioModel: ObservableObject {
   @Published var still: NSImage?
   @Published var error: String?
   @Published var outputSize = CGSize(width: 16, height: 9)
+  @Published var envProps: [StudioEnvProp] = []
+  @Published var presets: [StudioPreset] = []
+  @Published var preset: String?
+  /// A description is being read (the on-device model can take a few seconds).
+  @Published var describing = false
+  @Published var described: StudioDescribed?
 
   var send: ([String: Any]) -> Void = { emit($0) }
   let box = RenderBox()
@@ -185,6 +197,7 @@ final class StudioModel: ObservableObject {
         guard let name = w["name"] as? String, let colors = w["colors"] as? [[Double]] else { return nil }
         return StudioWallpaper(name: name, colors: colors)
       }
+      envProps = (initial["environment"] as? [[String: Any]] ?? []).compactMap(StudioEnvProp.init)
       trimEnd = duration
     }
     if let state = object["state"] {
@@ -199,6 +212,7 @@ final class StudioModel: ObservableObject {
           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else { return }
     if let state = object["state"] { receive(state: state) }
+    if let described = object["described"] as? [String: Any] { receiveDescribed(described) }
     if let state = object["layoutState"] {
       // Sent unasked, so it answers no change in flight.
       inFlight += 1
@@ -216,6 +230,7 @@ final class StudioModel: ObservableObject {
     if let error = object["error"] as? String {
       // With a state (the change undone) that state already answered the change in flight.
       if object["state"] == nil { inFlight = max(0, inFlight - 1) }
+      describing = false
       self.error = error
     }
   }
@@ -231,6 +246,8 @@ final class StudioModel: ObservableObject {
     canUndo = state.canUndo
     canRedo = state.canRedo
     readingLayout = state.readingLayout ?? false
+    presets = state.presets ?? []
+    preset = state.preset
     if inFlight == 0 {
       // A slider still moving would jump back to an older value; only settle when caught up.
       quiet = true
@@ -339,7 +356,7 @@ final class StudioModel: ObservableObject {
     guard let plan, let asset else { return }
     let scale = min(1, 1600 / Double(max(plan.width, plan.height)))
     let size = CGSize(width: (Double(plan.width) * scale).rounded(), height: (Double(plan.height) * scale).rounded())
-    box.set(PlanRenderer(plan: plan, scale: scale))
+    box.set(PlanRenderer(plan: plan, scale: scale, preview: true))
     if size == renderSize, composition != nil {
       refresh()
       return
@@ -555,6 +572,7 @@ struct ExportButton: View {
 /// The live preview: AVPlayer through the plan, or a still for `--render`.
 struct StudioPreview: View {
   @ObservedObject var model: StudioModel
+  @State private var orbitStart: (orbit: Double, height: Double)?
 
   var body: some View {
     GeometryReader { geo in
@@ -572,6 +590,14 @@ struct StudioPreview: View {
       .position(x: geo.size.width / 2, y: geo.size.height / 2)
       .contentShape(Rectangle())
       .onTapGesture(perform: model.togglePlay)
+      .gesture(DragGesture(minimumDistance: 4)
+        .onChanged { drag in
+          guard model.environmentOn else { return }
+          let start = orbitStart ?? (model.env("camera.orbit")?.number ?? 0, model.env("camera.height")?.number ?? 8)
+          orbitStart = start
+          model.orbit(from: start, by: drag.translation)
+        }
+        .onEnded { _ in orbitStart = nil })
     }
   }
 
@@ -795,7 +821,8 @@ struct StudioInspector: View {
         }
         camera
         pointer
-        frame
+        StudioEnvironmentSection(model: model)
+        if !model.environmentOn { frame }
         video
       }
       .padding(16)
@@ -1021,6 +1048,8 @@ final class StudioWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   /// ⌘Z, ⇧⌘Z, ⌫ (the selected zoom), ←/→ a frame (⇧ a second).
   private func key(_ event: NSEvent) -> Bool {
+    // Typing in a field (a description, a preset's name) keeps its keys.
+    if let editor = window?.firstResponder as? NSTextView, editor.isEditable { return false }
     let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
     let key = event.charactersIgnoringModifiers?.lowercased()
     switch (flags, key, event.keyCode) {

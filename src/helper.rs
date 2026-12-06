@@ -42,6 +42,30 @@ pub fn place(command: &mut Command) -> &mut Command {
     }
 }
 
+/// Asks the on-device language model what to change in a Studio environment: `input` holds the
+/// `prompt`, the current `environment` and its `properties` (`studio::environment::schema`).
+/// Fails when Apple Intelligence is off or unavailable here.
+pub fn describe_environment(input: &serde_json::Value) -> Result<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct Out {
+        changes: Option<serde_json::Value>,
+        error: Option<String>,
+    }
+    let path =
+        std::env::temp_dir().join(format!("scrawl-describe-{}.json", crate::make_bundle_id()));
+    std::fs::write(&path, serde_json::to_vec(input)?)?;
+    let out: Result<Out> = run_json(
+        &[os("describe-environment"), path.as_os_str()],
+        Duration::from_secs(45),
+    );
+    let _ = std::fs::remove_file(&path);
+    let out = out?;
+    if let Some(error) = out.error {
+        bail!("{error}");
+    }
+    out.changes.context("The model gave no changes")
+}
+
 pub fn path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("SCRAWL_HELPER") {
         return Ok(PathBuf::from(path));

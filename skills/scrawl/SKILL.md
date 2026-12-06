@@ -72,11 +72,16 @@ scrawl frames <bundle> --from 0:04 --to 0:06 [--fps 4]   # plain PNGs of a range
 scrawl send <bundle> --session ses_…  # queue the capture into an OpenCode session
 scrawl send <bundle> --clipboard      # copy the summary text to the clipboard
 scrawl export <bundle> [--out demo.mp4] [--zoom] [--crop auto|full|x,y,w,h] [--size 1920]
+scrawl studio <bundle> --preset Neon                 # Studio: the recording on a device in a 3D scene
+scrawl studio <bundle> --describe "a laptop on a walnut desk, light from the left, slow orbit"
+scrawl studio <bundle> --still frame.png --at 4000   # the finished Studio frame at 4 s, to look at
+scrawl export <bundle> --studio --out demo.mp4       # the video with its Studio edit
 ```
 
 - `zoom` and `frames` write into `<bundle>/zoom/`. Leave the rest of the bundle as it is, because Scrawl manages those files and cleans them up.
 - `send` without `--session` goes to the session the capture was addressed to (the `For session:` line), and otherwise to the most recently active session. With a recorded destination it refuses a different `--session` unless you pass `--reroute`, so check with the person before rerouting.
 - `export` writes one `.mp4` with the ink and clicks burned in and the audio in sync (default `~/Movies/Scrawl/<bundle>.mp4`). `--zoom` eases in toward the activity. `--no-ink`, `--no-clicks`, `--hevc` and `--fps` are also available.
+- `studio --preset` and `--describe` change the capture's Studio edit (`studio.json`) without opening a window and print what changed; `--preset Flat` takes the 3D environment off. A description names the device (laptop, phone, display, tablet, card), colours ("a teal floor", "purple to orange backdrop"), light ("warm light from the left", "dramatic"), the world ("fog", "stars", "a grid", "no floor"), the camera ("slow orbit", "35mm", "from above") and the finish ("more bloom", "no grain"). Words it doesn't know go to Apple's on-device model when the Mac has one. Check the result with `--still` before exporting.
 - Video and audio go to the Trash 7 days after a capture unless the person changed that in Settings. After that `zoom`, `frames` and `export` can't read the video, but `frames/`, the contact sheet and `scrawl.json` remain.
 - `scrawl <command> --help` lists every flag, and `scrawl skill` prints this guide as the installed version knows it.
 

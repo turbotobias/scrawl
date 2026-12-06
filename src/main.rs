@@ -525,9 +525,21 @@ enum Command {
         /// Draw the window to this PNG and exit, for checking the layout.
         #[arg(long, hide = true)]
         render: Option<PathBuf>,
-        /// With `--render`, the moment shown (video ms).
-        #[arg(long, hide = true)]
+        /// With `--render` or `--still`, the moment shown (video ms).
+        #[arg(long)]
         at: Option<u64>,
+        /// Put the recording in a 3D environment from a preset (`Studio`, `Night desk`, `Neon`,
+        /// `Gallery`, `Sunset`, `Deep space`, `Paper`, `Blueprint`, `Phone hero`, one you saved,
+        /// or `Flat` for none), saved to the capture without opening the window.
+        #[arg(long)]
+        preset: Option<String>,
+        /// Change the environment by describing it ("a laptop on a dark walnut desk, light from
+        /// the left, slow orbit"), saved to the capture without opening the window.
+        #[arg(long)]
+        describe: Option<String>,
+        /// Write the finished frame at `--at` to this PNG (export quality) and exit.
+        #[arg(long)]
+        still: Option<PathBuf>,
         /// Open the window in front with the keys. Without it, a window opened from an agent's
         /// shell (no terminal) goes just behind the window in front.
         #[arg(long)]
@@ -2686,12 +2698,33 @@ fn main() -> Result<()> {
             bundle,
             render,
             at,
+            preset,
+            describe,
+            still,
             front,
         } => {
+            if preset.is_some() || describe.is_some() {
+                println!(
+                    "{}",
+                    studio::editor::change(&bundle, preset.as_deref(), describe.as_deref())?
+                );
+            }
+            if let Some(png) = still {
+                studio::editor::still(&bundle, at, &png)?;
+                println!("Wrote {}", png.display());
+                return Ok(());
+            }
+            if (preset.is_some() || describe.is_some()) && render.is_none() {
+                return Ok(());
+            }
             helper::open_windows_from_shell(front);
             studio::editor::open(&bundle, render.map(|path| (path, at)), || {})
         }
-        Command::Improve { bundle, text, front } => {
+        Command::Improve {
+            bundle,
+            text,
+            front,
+        } => {
             helper::open_windows_from_shell(front);
             let outcome = match text {
                 Some(text) => Some(improve::apply(&bundle, &text)?),
