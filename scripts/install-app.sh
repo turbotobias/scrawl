@@ -12,6 +12,9 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 FRAMEWORKS_DIR="${CONTENTS_DIR}/Frameworks"
 SIGN_ID="Developer ID Application: Christopher Langton (QC99C9JE59)"
+# The app itself (started bare, or as `scrawl app …`), installed or run from a checkout: never a
+# `scrawl record` or `scrawl export` another session runs from the same binary, nor its helpers.
+APP_PROCESS='(Scrawl\.app/Contents/MacOS|target/debug)/scrawl( app( .*)?)?$'
 SPARKLE_PUBLIC_KEY="mIek27lttJe8cIBqVZFhh6reRKjpTx1h9ZY9OKWPtuM="
 
 # Never replace or restart Scrawl in the middle of a capture: the narration lives in memory until
@@ -61,17 +64,50 @@ recording_bundle() {
 }
 refuse_while_recording "not installing over it"
 
+# Every other Scrawl.app on this Mac: the same identifier in the other Applications folder (an older
+# install, a release dragged from its disk image). See retire_other_copies.
+same_dir() {
+  [[ -d "${1}" && -d "${2}" && "$(cd "${1}" && pwd -P)" == "$(cd "${2}" && pwd -P)" ]]
+}
+other_copies() {
+  local copy
+  for copy in "/Applications/Scrawl.app" "${HOME}/Applications/Scrawl.app"; do
+    [[ -d "${copy}" ]] && ! same_dir "${copy}" "${APP_DIR}" || continue
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "${copy}/Contents/Info.plist" 2>/dev/null)" == "dev.kitlangton.scrawl" ]] || continue
+    printf '%s\n' "${copy}"
+  done
+}
+
 cd "${REPO_DIR}"
 chmod +x "${REPO_DIR}/scripts/setup-sparkle.sh" "${REPO_DIR}/scripts/release-app.sh" 2>/dev/null || true
 SPARKLE_DIR="$("${REPO_DIR}/scripts/setup-sparkle.sh" 2>/dev/null || true)"
 taskpolicy -c utility cargo build -j 3
 
-# The certificate the installed app is signed with, read before the new binaries replace it.
+# The certificate macOS holds Scrawl's grants under, read before the new binaries replace it: the
+# running copy's first (the person gave its grants last: 2026-12-07 they were the /Applications
+# copy's, not this folder's), then this folder's, then the other copy's. Only one still valid here.
+VALID_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+running_copy() {
+  local pid exe
+  for pid in $(pgrep -f "${APP_PROCESS}" || true); do
+    exe="$(ps -o comm= -p "${pid}" 2>/dev/null || true)"
+    if [[ "${exe}" == *.app/Contents/MacOS/scrawl ]]; then
+      printf '%s\n' "${exe%/Contents/MacOS/scrawl}"
+      return 0
+    fi
+  done
+}
 PREV_ID=""
 CERTS="$(mktemp -d)"
-if codesign -d --extract-certificates="${CERTS}/cert" "${APP_DIR}" 2>/dev/null && [[ -f "${CERTS}/cert0" ]]; then
-  PREV_ID="$(shasum -a 1 "${CERTS}/cert0" | awk '{ print toupper($1) }')"
-fi
+while IFS= read -r copy; do
+  rm -f "${CERTS}"/cert*
+  [[ -n "${copy}" ]] && codesign -d --extract-certificates="${CERTS}/cert" "${copy}" 2>/dev/null && [[ -f "${CERTS}/cert0" ]] || continue
+  cert_hash="$(shasum -a 1 "${CERTS}/cert0" | awk '{ print toupper($1) }')"
+  if grep -q "${cert_hash}" <<<"${VALID_IDS}"; then
+    PREV_ID="${cert_hash}"
+    break
+  fi
+done < <(running_copy; printf '%s\n' "${APP_DIR}"; other_copies)
 rm -rf "${CERTS}"
 
 refuse_while_recording "built, not installed over it"
@@ -154,12 +190,11 @@ PLIST
 # an expired one can share its name), else ad hoc. A certificate keeps Screen Recording, Microphone
 # and Accessibility across rebuilds; an ad-hoc signature is new every build, so macOS asks again.
 # The first build signed with a certificate may show a keychain prompt: Always Allow.
-VALID_IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
 if [[ -n "${SCRAWL_SIGN_ID:-}" ]]; then
   IDENTITY="${SCRAWL_SIGN_ID}"
 elif grep -q "${SIGN_ID}" <<<"${VALID_IDS}"; then
   IDENTITY="${SIGN_ID}"
-elif [[ -n "${PREV_ID}" ]] && grep -q "${PREV_ID}" <<<"${VALID_IDS}"; then
+elif [[ -n "${PREV_ID}" ]]; then
   IDENTITY="${PREV_ID}"
 else
   IDENTITY="$(awk '/"Apple Development: /{ print $2; exit }' <<<"${VALID_IDS}")"
@@ -170,6 +205,31 @@ if [[ "${IDENTITY}" == "-" ]]; then
 else
   echo "Signing with $(grep -m1 -F "${IDENTITY}" <<<"${VALID_IDS}" | sed 's/^ *[0-9]*) //' || echo "${IDENTITY}")" >&2
 fi
+# The requirement macOS files each grant under: this identifier from this team, not this one
+# certificate. codesign's default names the certificate, so a renewed one (yearly, for Apple
+# Development) or a teammate's cost Screen Recording, the Microphone, the Camera and Accessibility;
+# under the team they stay. A grant made under the old requirement still holds: this certificate
+# meets it.
+TEAM=""
+if [[ "${IDENTITY}" != "-" ]]; then
+  PROBE_DIR="$(mktemp -d)"
+  cp /usr/bin/true "${PROBE_DIR}/probe"
+  if codesign --force --sign "${IDENTITY}" "${PROBE_DIR}/probe" 2>/dev/null; then
+    TEAM="$(codesign -dv "${PROBE_DIR}/probe" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  fi
+  rm -rf "${PROBE_DIR}"
+  [[ "${TEAM}" =~ ^[A-Z0-9]{10}$ ]] || TEAM=""
+fi
+sign() {
+  local identifier="${1}" path="${2}"
+  if [[ -n "${TEAM}" ]]; then
+    codesign --force --sign "${IDENTITY}" --identifier "${identifier}" \
+      --requirements "=designated => identifier \"${identifier}\" and anchor apple generic and certificate leaf[subject.OU] = \"${TEAM}\"" \
+      "${path}"
+  else
+    codesign --force --sign "${IDENTITY}" --identifier "${identifier}" "${path}"
+  fi
+}
 if [[ -d "${FRAMEWORKS_DIR}/Sparkle.framework/Versions/B" ]]; then
   SPARKLE_VER="${FRAMEWORKS_DIR}/Sparkle.framework/Versions/B"
   codesign --force --sign "${IDENTITY}" "${SPARKLE_VER}/XPCServices/Installer.xpc"
@@ -178,8 +238,8 @@ if [[ -d "${FRAMEWORKS_DIR}/Sparkle.framework/Versions/B" ]]; then
   codesign --force --sign "${IDENTITY}" "${SPARKLE_VER}/Updater.app"
   codesign --force --sign "${IDENTITY}" "${FRAMEWORKS_DIR}/Sparkle.framework"
 fi
-codesign --force --sign "${IDENTITY}" --identifier "dev.kitlangton.scrawl.helper" "${MACOS_DIR}/scrawl-helper"
-codesign --force --sign "${IDENTITY}" --identifier "dev.kitlangton.scrawl" "${APP_DIR}"
+sign "dev.kitlangton.scrawl.helper" "${MACOS_DIR}/scrawl-helper"
+sign "dev.kitlangton.scrawl" "${APP_DIR}"
 
 # Scrawl Studio, an app of its own beside Scrawl: a Dock icon, a desk to drop things on, files
 # opened with it. The same two binaries, the helper as its main executable: started bare under this
@@ -251,8 +311,8 @@ if [[ -n "${STUDIO_DIR}" ]]; then
 </dict>
 </plist>
 PLIST
-  codesign --force --sign "${IDENTITY}" --identifier "dev.kitlangton.scrawl.studio.tool" "${STUDIO_MACOS}/scrawl"
-  codesign --force --sign "${IDENTITY}" --identifier "dev.kitlangton.scrawl.studio" "${STUDIO_DIR}"
+  sign "dev.kitlangton.scrawl.studio.tool" "${STUDIO_MACOS}/scrawl"
+  sign "dev.kitlangton.scrawl.studio" "${STUDIO_DIR}"
   # Known to Launch Services at once: Spotlight, `open -a "Scrawl Studio"`, Open With.
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${STUDIO_DIR}" || true
 fi
@@ -263,9 +323,6 @@ fi
 
 ln -sf "${MACOS_DIR}/scrawl" "${HOME}/bin/scrawl"
 
-# The app itself (started bare, or as `scrawl app …`), installed or run from a checkout: never a
-# `scrawl record` or `scrawl export` another session runs from the same binary, nor its helpers.
-APP_PROCESS='(Scrawl\.app/Contents/MacOS|target/debug)/scrawl( app( .*)?)?$'
 
 scrawl_running() {
   local status=0
@@ -296,6 +353,44 @@ if scrawl_running; then
   echo "the old Scrawl is still running; quit it and run this again" >&2
   exit 1
 fi
+# One Scrawl.app on this Mac. Another copy under the same identifier, signed by another certificate,
+# takes turns with this one at macOS's grants: each start of one finds the other's requirement on
+# them, and macOS asks again (2026-12-07: a login item started an older /Applications copy, and
+# tccd failed to match it for Screen Recording, the Microphone, the Camera and Accessibility; it
+# also had no `scrawl film`, and Homebrew's `scrawl` link ran it). Stopped above with this one, it
+# goes to the Trash, and its login item and `scrawl` links come here.
+retire_other_copies() {
+  local copy link items
+  while IFS= read -r copy; do
+    [[ -n "${copy}" ]] || continue
+    for link in /opt/homebrew/bin/scrawl /usr/local/bin/scrawl; do
+      if [[ -L "${link}" && "$(readlink "${link}")" == "${copy}"/* ]]; then
+        ln -sf "${MACOS_DIR}/scrawl" "${link}" || true
+      fi
+    done
+    items="$(osascript -e 'tell application "System Events" to get the path of every login item' 2>/dev/null || true)"
+    if [[ ", ${items}, " == *", ${copy}, "* ]]; then
+      osascript - "${copy}" "${APP_DIR}" >/dev/null <<'APPLESCRIPT' ||
+on run argv
+  tell application "System Events"
+    delete (every login item whose path is (item 1 of argv))
+    if (count of (every login item whose path is (item 2 of argv))) is 0 then
+      make login item at end with properties {path:(item 2 of argv), hidden:false}
+    end if
+  end tell
+end run
+APPLESCRIPT
+        echo "Couldn't move the login item from ${copy}: change it in System Settings › General › Login Items" >&2
+    fi
+    if /usr/bin/trash "${copy}" 2>/dev/null || mv "${copy}" "${HOME}/.Trash/Scrawl $(date '+%Y-%m-%d %H.%M.%S').app" 2>/dev/null; then
+      echo "Moved the other Scrawl (${copy}) to the Trash: two copies take turns at its permissions" >&2
+    else
+      echo "Couldn't move ${copy} to the Trash: drag it there, or macOS keeps asking for Scrawl's permissions" >&2
+    fi
+  done < <(other_copies)
+}
+retire_other_copies
+
 open -a "${APP_DIR}" || (sleep 0.3 && open -n -a "${APP_DIR}")
 sleep 0.3
 pgrep -fl "${APP_PROCESS}"
