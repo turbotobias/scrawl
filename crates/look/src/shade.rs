@@ -55,6 +55,10 @@ mod tests {
             "look_reflectance",
             "look_ground_dir",
             "look_tone",
+            "look_tone_shoulder",
+            "look_highlight",
+            "look_normal_xy",
+            "look_frame",
         ] {
             assert!(
                 names.iter().any(|n| n == want),

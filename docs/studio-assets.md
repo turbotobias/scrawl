@@ -28,7 +28,7 @@ In order of how much each one buys:
 | Source | Licence | What it has | Used |
 |---|---|---|---|
 | [Poly Haven](https://polyhaven.com/license) | CC0, no attribution required | HDRIs, PBR materials and models | Yes: every sky and surface today |
-| [ambientCG](https://docs.ambientcg.com/license/) | CC0 | PBR materials, some HDRIs | Ready in the catalogue (`Source::AmbientCg`); PaceMap's ground materials come from here |
+| [ambientCG](https://docs.ambientcg.com/license/) | CC0 | PBR materials, some HDRIs | Nine ground surfaces (`Source::AmbientCg`): PaceMap's ground near the eye, and Studio's floors |
 | [Physically Based](https://github.com/AntonPalmqvist/physically-based-api) | CC0 | Measured base colour, IOR and roughness of real materials | Reference values for painted surfaces and metals |
 | Megascans on Fab | Fab licence | Very good scans, free since 2026-11 ([CG Channel](https://www.cgchannel.com/2026/11/epic-has-made-megascans-free-again-for-good-this-time/)) | No: see below |
 | Making our own | Ours | Photographs with a 360° camera, scans with a phone | Only a person's own sky (below) |
@@ -73,6 +73,7 @@ use they track.
 Eight skies and ten surfaces, chosen to cover the moods a product shot needs, each tried under a
 phone at rest and from a low camera. Skies are 2K EXR or HDR (5 MB each), enough for light and
 blurred reflections; surfaces are 2K JPEG, three maps each (2 to 10 MB). All eighteen are 116 MB.
+Then nine ground surfaces from ambientCG, which PaceMap draws near the eye (below).
 
 | Sky | Poly Haven | By | Mood |
 |---|---|---|---|
@@ -100,6 +101,25 @@ blurred reflections; surfaces are 2K JPEG, three maps each (2 to 10 MB). All eig
 
 The makers are in `look::credits`, as Poly Haven's API names them; a test keeps every Poly
 Haven asset in the catalogue credited.
+
+| Surface | ambientCG | Repeats every |
+|---|---|---|
+| Road | `Asphalt031` | 2 m (size not given), broken up |
+| Cast concrete | `Concrete034` | 1.1 × 0.55 m, broken up |
+| Grass | `Grass004` | 1.4 m, broken up |
+| Forest floor | `ScatteredLeaves009` | 1.7 m, broken up |
+| Soil | `Ground048` | 1.4 m, broken up |
+| Sand | `Ground080` | 2 m (size not given), broken up |
+| Snow | `Snow006` | 2.5 m, broken up |
+| Rock | `Rock030` | 2 m (size not given), broken up |
+| Gravel | `Gravel022` | 1.5 m, broken up |
+
+ambientCG offers each only as a zip (1K JPEG, 4 to 11 MB): the catalogue pins each map as the file
+inside it, by that file's own SHA-256, so the same file zipped again still matches. The fetcher
+takes them out with `unzip` and throws the zip away. ambientCG gives occlusion and roughness as two
+maps and no metal; the fetcher packs them into the `arm.png` every renderer reads, and keeps the
+height map, which PaceMap blends two grounds by (the higher shows through). They are 1K, as PaceMap
+draws them; Studio's Poly Haven floors are 2K. A repeat that isn't square says so (`aspect`).
 
 "Broken up" surfaces have no grid, so the shader hides the repeat (each tile of the pattern is
 shifted and turned by a hash of where it is). Tiles and boards keep their grid.
@@ -136,13 +156,16 @@ where the shot wants it.
 PaceMap draws terrain with Bevy (wgpu, WGSL) and needs the same things: skies, ground materials, an
 exposure that holds from noon to night, a tone curve. The `look` crate is the one place for them:
 
-- `look::catalogue`: every sky and surface, its source, licence and checksums.
+- `look::catalogue`: every sky and surface, its source, licence and checksums. PaceMap's ground
+  materials are its ambientCG surfaces (`pace-map-bake materials`).
 - `look::credits`: who made each one, its credit line, and where to support its source.
-- `look::fetch`: the checked download, with mirrors as a fallback.
-- `look::bake`: a sky's sun, ambient light and exposure.
+- `look::fetch`: the checked download, with mirrors; zipped files taken out, ARM packed.
+- `look::bake`: a sky's sun, ambient light and exposure. PaceMap measures the sky it draws with it
+  (`pace_world::sky::light`), white-balanced (`Light::balanced`) as its photographs are.
 - `look::shade` (`shade.wgsl`): functions with no bindings, prefixed `look_`: the BRDF, the sky's
   light on a surface, the ground projection, normal maps, the two tone curves. Bevy imports it as a
-  shader module; Studio's Metal shader gets it translated by naga at build time.
+  shader module (PaceMap's highlights, Fresnel, reflections, normal maps and tone shoulder);
+  Studio's Metal shader gets it translated by naga at build time.
 
 PaceMap takes the crate by path (`../scrawl/crates/look`), as it takes `pace-geo` from Pace. A change
 here reaches both on their next build, and each checks it against its own pictures: Studio's stills

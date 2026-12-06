@@ -87,6 +87,44 @@ pub struct Light {
     pub ground: [f32; 3],
 }
 
+impl Light {
+    /// The light on a white surface facing straight up: the sky's and the sun's, as metered.
+    pub fn card(&self) -> [f32; 3] {
+        let a = ambient(&self.sh, [0.0, 1.0, 0.0]);
+        let s = self.sun.dir[1].max(0.0);
+        [0, 1, 2].map(|i| a[i] + self.sun.color[i] * s)
+    }
+
+    /// What each channel is multiplied by to white-balance the light on that card: grey, as
+    /// bright as it was.
+    pub fn balance(&self) -> [f32; 3] {
+        let card = self.card();
+        let l = luma(card);
+        card.map(|c| if c > 1e-9 { l / c } else { 1.0 })
+    }
+
+    /// The light as a camera white-balanced to it sees it: the sun and the sky each scaled by
+    /// [`Light::balance`], so a white card facing up comes out grey and as bright as metered,
+    /// while the shade stays bluer than the sun. For a renderer whose pictures are white-balanced
+    /// already (PaceMap's map, drawn from photographs). `scale` is a texel's and stays as it is:
+    /// a sky drawn balanced too is multiplied by the balance where it is drawn.
+    pub fn balanced(&self) -> Light {
+        let b = self.balance();
+        let by = |c: [f32; 3]| [0, 1, 2].map(|i| c[i] * b[i]);
+        Light {
+            sun: Sun {
+                color: by(self.sun.color),
+                ..self.sun
+            },
+            sh: self.sh.map(by),
+            zenith: by(self.zenith),
+            horizon: by(self.horizon),
+            ground: by(self.ground),
+            ..*self
+        }
+    }
+}
+
 pub fn luma(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
@@ -368,6 +406,45 @@ mod tests {
             }
         }
         e
+    }
+
+    #[test]
+    fn a_balanced_light_is_grey_on_a_card_as_bright_as_metered_and_its_shade_still_blue() {
+        // A blue sky over a warm sun.
+        let mut e = sky(0.0, [0.0, 1.0, 0.0]);
+        for y in 0..e.height {
+            for x in 0..e.width {
+                let up = e.direction(x, y)[1] > 0.0;
+                e.texels[y * e.width + x] = if up {
+                    [0.2, 0.35, 0.7]
+                } else {
+                    [0.1, 0.09, 0.08]
+                };
+            }
+        }
+        let toward = normalize([0.3, 0.7, -0.4]);
+        for y in 0..e.height {
+            for x in 0..e.width {
+                if dot(e.direction(x, y), toward) > 0.9995 {
+                    e.texels[y * e.width + x] = [4000.0, 3600.0, 3000.0];
+                }
+            }
+        }
+        let light = bake(&e);
+        let card = light.card();
+        // Not grey: the sun's warmth and the sky's blue don't cancel.
+        assert!((card[0] - card[2]).abs() > 0.05 * card[1], "{card:?}");
+        let balanced = light.balanced();
+        let grey = balanced.card();
+        assert!(
+            (grey[0] - grey[2]).abs() < 1e-4 && (grey[1] - grey[2]).abs() < 1e-4,
+            "{grey:?}"
+        );
+        assert!((luma(grey) - luma(card)).abs() < 1e-4);
+        // Out of the sun, a face looking up is still bluer than one in it.
+        let shade = ambient(&balanced.sh, [0.0, 1.0, 0.0]);
+        assert!(shade[2] > shade[0] * 1.2, "{shade:?}");
+        assert_eq!(balanced.scale, light.scale);
     }
 
     #[test]

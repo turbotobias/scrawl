@@ -65,8 +65,27 @@ fn look_smith(nov: f32, nol: f32, rough: f32) -> f32 {
     return (nov / (nov * (1.0 - k) + k)) * (nol / (nol * (1.0 - k) + k));
 }
 
+// Schlick's share of light a surface of reflectance `f0` head-on reflects, seen at cosine `c`:
+// clamped, so a cosine a rounding past 1 can't make it NaN, and without `pow` (PaceMap's).
 fn look_schlick(c: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - c, 5.0);
+    let m = clamp(1.0 - c, 0.0, 1.0);
+    let m2 = m * m;
+    return f0 + (vec3<f32>(1.0) - f0) * (m2 * m2 * m);
+}
+
+// The highlight of a white light from `l` on a surface as rough as `rough` (0 a mirror, 1
+// chalk), Fresnel left out: GGX's spread times Smith's shadowing over 4 n·v n·l, times n·l. For
+// a renderer that weighs Fresnel its own way (PaceMap's sheen on a wall, a wave's glint); times
+// π it is `look_direct`'s highlight.
+fn look_highlight(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
+    let nol = dot(n, l);
+    if (nol <= 0.0) {
+        return 0.0;
+    }
+    let nov = max(dot(n, v), 1e-3);
+    let h = normalize(l + v);
+    let a = max(rough * rough, 0.0025);
+    return look_ggx(max(0.0, dot(n, h)), a) * look_smith(nov, nol, rough) * nol / (4.0 * nov * nol + 1e-4);
 }
 
 // One directional light of `color` (over π) from `l` on a surface: diffuse plus a GGX highlight.
@@ -78,12 +97,8 @@ fn look_direct(
     if (nol <= 0.0) {
         return vec3<f32>(0.0);
     }
-    let nov = max(dot(n, v), 1e-3);
-    let h = normalize(l + v);
-    let a = max(rough * rough, 0.0025);
-    let f = look_schlick(max(0.0, dot(h, v)), f0);
-    let spec = look_ggx(max(0.0, dot(n, h)), a) * look_smith(nov, nol, rough) * f / (4.0 * nov * nol + 1e-4);
-    return color * nol * (diffuse * (vec3<f32>(1.0) - f) + spec * LOOK_PI);
+    let f = look_schlick(max(0.0, dot(normalize(l + v), v)), f0);
+    return color * (diffuse * (vec3<f32>(1.0) - f) * nol + f * (look_highlight(n, v, l, rough) * LOOK_PI));
 }
 
 // How much of the surroundings a surface reflects, over the whole of its highlight's lobe
@@ -104,6 +119,28 @@ fn look_normal_map(t: vec3<f32>, tx: vec3<f32>, ty: vec3<f32>, n: vec3<f32>, str
     return normalize(tx * (m.x * strength) + ty * (m.y * strength) + n * max(m.z, 1e-3));
 }
 
+// A normal map kept in two channels (x, y, 0..1; its blue rebuilt, a unit normal facing out),
+// as a texel `look_normal_map` takes: the other two channels of a packed map left for roughness
+// and occlusion, as PaceMap's ground packs them.
+fn look_normal_xy(xy: vec2<f32>) -> vec3<f32> {
+    let m = xy * 2.0 - vec2<f32>(1.0);
+    let z = sqrt(max(1.0 - dot(m, m), 0.0));
+    return vec3<f32>(xy, z * 0.5 + 0.5);
+}
+
+// Which ways a map's right and up run on a surface of normal `n`, from how the point `dpx`,
+// `dpy` and the map's coordinates `dtx`, `dty` change across a pixel (a fragment shader's
+// derivatives; the map's rows run down, as a picture's do). Both scaled alike, as
+// `look_normal_map` takes them, with no tangents stored in the mesh (Schüler's cotangent frame).
+fn look_frame(dpx: vec3<f32>, dpy: vec3<f32>, dtx: vec2<f32>, dty: vec2<f32>, n: vec3<f32>) -> mat2x3<f32> {
+    let p2 = cross(dpy, n);
+    let p1 = cross(n, dpx);
+    let right = p2 * dtx.x + p1 * dty.x;
+    let down = p2 * dtx.y + p1 * dty.y;
+    let inv = inverseSqrt(max(max(dot(right, right), dot(down, down)), 1e-12));
+    return mat2x3<f32>(right * inv, -down * inv);
+}
+
 // MARK: the sky's own ground
 
 // Where to look in a sky taken `height` metres up for its ground at floor point `p` (metres, the
@@ -120,23 +157,28 @@ fn look_ground_dir(p: vec3<f32>, rd: vec3<f32>, height: f32, reach: f32) -> vec3
 
 // MARK: the tone curve, scene light to the picture's
 
-// Khronos PBR Neutral: colours kept as they are up to 0.76, highlights rolled off toward white
-// with their hue. The default, so a screen's picture keeps its colours.
-fn look_tone_neutral(color: vec3<f32>) -> vec3<f32> {
+// PBR Neutral's shoulder alone: everything under 0.76 kept exactly, highlights rolled off
+// toward white with their hue. For a picture whose darks are already where they belong (a map
+// drawn from photographs, PaceMap's), which the curve's toe would darken.
+fn look_tone_shoulder(c: vec3<f32>) -> vec3<f32> {
     let start = 0.76;
     let desaturation = 0.15;
-    let x = min(color.r, min(color.g, color.b));
-    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
-    var c = color - vec3<f32>(offset);
     let peak = max(c.r, max(c.g, c.b));
     if (peak < start) {
         return c;
     }
     let d = 1.0 - start;
     let rolled = 1.0 - d * d / (peak + d - start);
-    c = c * (rolled / peak);
     let g = 1.0 - 1.0 / (desaturation * (peak - rolled) + 1.0);
-    return mix(c, vec3<f32>(rolled), g);
+    return mix(c * (rolled / peak), vec3<f32>(rolled), g);
+}
+
+// Khronos PBR Neutral: colours kept as they are up to 0.76, highlights rolled off toward white
+// with their hue. The default, so a screen's picture keeps its colours.
+fn look_tone_neutral(color: vec3<f32>) -> vec3<f32> {
+    let x = min(color.r, min(color.g, color.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    return look_tone_shoulder(color - vec3<f32>(offset));
 }
 
 fn look_agx_curve(x: vec3<f32>) -> vec3<f32> {

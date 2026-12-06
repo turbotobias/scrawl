@@ -5,9 +5,15 @@
 //!
 //! `curl` (in macOS, and in every CI image) does the transfer: no HTTP stack to carry. Mirrors,
 //! when given, are tried first and hold files by their hash (`<mirror>/<sha256>`), so they need
-//! no layout of their own; the source's URL is the last resort.
+//! no layout of their own; the source's URL is the last resort. A file its source offers only
+//! inside a zip (ambientCG) is taken out of it with `unzip` (also in both), the zip fetched once
+//! for all the files a call wants from it and thrown away after; a mirror holds the file itself.
+//!
+//! A surface whose source gives its occlusion and roughness apart has them packed into one
+//! ARM picture beside them (feature `decode`), so every renderer reads every surface the same
+//! way: [`Fetcher::surface`] (feature `pack`).
 
-use crate::catalogue::File;
+use crate::catalogue::{Arm, File, PACKED_ARM, Surface};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -67,6 +73,7 @@ impl Fetcher {
         std::fs::create_dir_all(&folder)
             .map_err(|e| Error(format!("can't make {}: {e}", folder.display())))?;
         let mut paths = Vec::with_capacity(files.len());
+        let mut zips: Vec<(String, PathBuf)> = Vec::new();
         for file in files {
             let path = self.path(id, file);
             if std::fs::metadata(&path).is_ok_and(|m| m.len() == file.bytes) {
@@ -76,14 +83,22 @@ impl Fetcher {
             progress(file);
             let part = folder.join(format!(".{}.{}.part", file.name, std::process::id()));
             let mut failures = Vec::new();
-            let urls = self
+            // The mirrors hold the file itself; the source may hold it in a zip.
+            let mut tries: Vec<(String, Option<&str>)> = self
                 .mirrors
                 .iter()
-                .map(|m| format!("{}/{}", m.trim_end_matches('/'), file.sha256))
-                .chain(std::iter::once(file.url.to_owned()));
+                .map(|m| (format!("{}/{}", m.trim_end_matches('/'), file.sha256), None))
+                .collect();
+            tries.push((file.url.to_owned(), file.member));
             let mut done = false;
-            for url in urls {
-                match self.download(&url, &part).and_then(|()| check(&part, file)) {
+            for (url, member) in tries {
+                let got = match member {
+                    None => self.download(&url, &part),
+                    Some(member) => self
+                        .zip(&url, &folder, &mut zips)
+                        .and_then(|zip| unzip(&zip, member, &part)),
+                };
+                match got.and_then(|()| check(&part, file)) {
                     Ok(()) => {
                         std::fs::rename(&part, &path)
                             .map_err(|e| Error(format!("can't keep {}: {e}", path.display())))?;
@@ -97,6 +112,7 @@ impl Fetcher {
                 }
             }
             if !done {
+                drop_zips(&zips);
                 return Err(Error(format!(
                     "couldn't fetch {} of {id}: {}",
                     file.name,
@@ -105,7 +121,69 @@ impl Fetcher {
             }
             paths.push(path);
         }
+        drop_zips(&zips);
         Ok(paths)
+    }
+
+    /// The zip at `url`, fetched into `folder` the first time this call wants it.
+    fn zip(
+        &self,
+        url: &str,
+        folder: &Path,
+        zips: &mut Vec<(String, PathBuf)>,
+    ) -> Result<PathBuf, Error> {
+        if let Some((_, path)) = zips.iter().find(|(u, _)| u == url) {
+            return Ok(path.clone());
+        }
+        let path = folder.join(format!(".{}.{}.zip.part", zips.len(), std::process::id()));
+        if let Err(e) = self.download(url, &path) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        zips.push((url.to_owned(), path.clone()));
+        Ok(path)
+    }
+
+    /// Where a surface's maps are as a renderer reads them, here or not: its colour, normal, ARM
+    /// (the source's, or the one packed from its maps) and height.
+    pub fn surface_files(&self, s: &Surface) -> SurfaceFiles {
+        SurfaceFiles {
+            base: self.path(s.id, &s.maps.base),
+            normal: self.path(s.id, &s.maps.normal),
+            arm: match s.maps.arm {
+                Arm::Packed(f) => self.path(s.id, &f),
+                Arm::Apart { .. } => self.dir.join(s.id).join(PACKED_ARM),
+            },
+            height: s.maps.height.map(|f| self.path(s.id, &f)),
+        }
+    }
+
+    /// Whether a surface is here as a renderer reads it, its ARM packed if the source gave it
+    /// apart.
+    pub fn has_surface(&self, s: &Surface) -> bool {
+        self.has(s.id, &s.maps.files())
+            && std::fs::metadata(self.surface_files(s).arm).is_ok_and(|m| m.len() > 0)
+    }
+
+    /// A surface as a renderer reads it: fetches what is missing, then packs an ARM its source
+    /// gave apart.
+    #[cfg(feature = "pack")]
+    pub fn surface(&self, s: &Surface, progress: impl FnMut(&File)) -> Result<SurfaceFiles, Error> {
+        self.fetch(s.id, &s.maps.files(), progress)?;
+        let files = self.surface_files(s);
+        if let Arm::Apart {
+            occlusion,
+            roughness,
+        } = s.maps.arm
+            && !self.has_surface(s)
+        {
+            pack_arm(
+                occlusion.map(|f| self.path(s.id, &f)).as_deref(),
+                &self.path(s.id, &roughness),
+                &files.arm,
+            )?;
+        }
+        Ok(files)
     }
 
     fn download(&self, url: &str, to: &Path) -> Result<(), Error> {
@@ -134,6 +212,78 @@ impl Fetcher {
             ))
         }
     }
+}
+
+/// A surface's maps on disk, as a renderer reads them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurfaceFiles {
+    /// Colour, sRGB.
+    pub base: PathBuf,
+    /// Normal, OpenGL's convention (green up).
+    pub normal: PathBuf,
+    /// Ambient occlusion, roughness and metalness in R, G and B.
+    pub arm: PathBuf,
+    /// Height, white high, where the source has one.
+    pub height: Option<PathBuf>,
+}
+
+fn drop_zips(zips: &[(String, PathBuf)]) {
+    for (_, path) in zips {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// `member` of the zip at `zip`, written to `to`. `unzip -p` writes it to its output, never to a
+/// path the zip names.
+fn unzip(zip: &Path, member: &str, to: &Path) -> Result<(), Error> {
+    let out = Command::new("unzip")
+        .arg("-p")
+        .arg(zip)
+        .arg(member)
+        .output()
+        .map_err(|e| Error(format!("can't run unzip: {e}")))?;
+    if !out.status.success() {
+        return Err(Error(format!(
+            "{member} isn't in the zip: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    std::fs::write(to, &out.stdout).map_err(|e| Error(format!("{}: {e}", to.display())))
+}
+
+/// Occlusion (white where there is none) and roughness into R and G of one PNG, no metal, at the
+/// roughness map's size: written beside `to` and renamed into place.
+#[cfg(feature = "pack")]
+pub fn pack_arm(occlusion: Option<&Path>, roughness: &Path, to: &Path) -> Result<(), Error> {
+    let open = |p: &Path| {
+        image::open(p)
+            .map(|i| i.to_luma8())
+            .map_err(|e| Error(format!("{}: {e}", p.display())))
+    };
+    let rough = open(roughness)?;
+    let (w, h) = rough.dimensions();
+    let ao = match occlusion {
+        Some(p) => {
+            let ao = open(p)?;
+            if ao.dimensions() != (w, h) {
+                image::imageops::resize(&ao, w, h, image::imageops::FilterType::Triangle)
+            } else {
+                ao
+            }
+        }
+        None => image::GrayImage::from_pixel(w, h, image::Luma([255])),
+    };
+    let arm = image::RgbImage::from_fn(w, h, |x, y| {
+        image::Rgb([ao.get_pixel(x, y)[0], rough.get_pixel(x, y)[0], 0])
+    });
+    let name = to.file_name().and_then(|n| n.to_str()).unwrap_or("arm");
+    let part = to.with_file_name(format!(".{name}.{}.part", std::process::id()));
+    arm.save_with_format(&part, image::ImageFormat::Png)
+        .map_err(|e| Error(format!("{}: {e}", part.display())))?;
+    std::fs::rename(&part, to).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        Error(format!("can't keep {}: {e}", to.display()))
+    })
 }
 
 /// Whether the file at `path` is `file`: its size, then its SHA-256.
@@ -195,6 +345,7 @@ mod tests {
             url,
             bytes: 7,
             sha256: sha,
+            member: None,
         };
         let fetcher = Fetcher::new(dir.join("assets"), "look-test/0");
         let mut heard = 0;
@@ -211,6 +362,7 @@ mod tests {
             url,
             bytes: 7,
             sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            member: None,
         };
         let err = fetcher.fetch("b", &[bad], |_| {}).unwrap_err();
         assert!(err.0.contains("SHA-256"), "{err}");
@@ -219,5 +371,172 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(dir.join("assets/b")).unwrap().collect();
         assert!(left.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A zip of `entries`, stored (not compressed), as a source's would be read.
+    fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for &b in data {
+                c ^= b as u32;
+                for _ in 0..8 {
+                    c = if c & 1 == 1 {
+                        (c >> 1) ^ 0xEDB8_8320
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        let (mut out, mut central) = (Vec::new(), Vec::new());
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            let (crc, len, n) = (crc32(data), data.len() as u32, name.len() as u16);
+            let header = |sig: u32, central: bool| {
+                let mut h = sig.to_le_bytes().to_vec();
+                if central {
+                    h.extend(20u16.to_le_bytes());
+                }
+                for v in [20u16, 0, 0, 0, 0] {
+                    h.extend(v.to_le_bytes());
+                }
+                h.extend(crc.to_le_bytes());
+                h.extend(len.to_le_bytes());
+                h.extend(len.to_le_bytes());
+                h.extend(n.to_le_bytes());
+                h.extend(0u16.to_le_bytes());
+                if central {
+                    for v in [0u16, 0, 0] {
+                        h.extend(v.to_le_bytes());
+                    }
+                    h.extend(0u32.to_le_bytes());
+                    h.extend(offset.to_le_bytes());
+                }
+                h.extend(name.as_bytes());
+                h
+            };
+            out.extend(header(0x0403_4b50, false));
+            out.extend(*data);
+            central.extend(header(0x0201_4b50, true));
+        }
+        let (at, size, count) = (out.len() as u32, central.len() as u32, entries.len() as u16);
+        out.extend(central);
+        out.extend(0x0605_4b50u32.to_le_bytes());
+        for v in [0u16, 0, count, count] {
+            out.extend(v.to_le_bytes());
+        }
+        out.extend(size.to_le_bytes());
+        out.extend(at.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn a_zipped_file_is_taken_out_checked_and_the_zip_thrown_away() {
+        let dir = scratch("zip");
+        let zip = dir.join("Ground_1K-JPG.zip");
+        std::fs::write(
+            &zip,
+            stored_zip(&[
+                ("Ground_Color.jpg", b"colour"),
+                ("Ground_Roughness.jpg", b"rough!"),
+            ]),
+        )
+        .unwrap();
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let url = leak(format!("file://{}", zip.display()));
+        let member = |name: &'static str, member: &'static str, data: &[u8]| {
+            let at = dir.join(format!("{name}.want"));
+            std::fs::write(&at, data).unwrap();
+            File {
+                name,
+                url,
+                bytes: data.len() as u64,
+                sha256: leak(sha256(&at).unwrap()),
+                member: Some(member),
+            }
+        };
+        let colour = member("base.jpg", "Ground_Color.jpg", b"colour");
+        let rough = member("roughness.jpg", "Ground_Roughness.jpg", b"rough!");
+        let fetcher = Fetcher::new(dir.join("assets"), "look-test/0");
+        let paths = fetcher.fetch("ground", &[colour, rough], |_| {}).unwrap();
+        assert_eq!(std::fs::read(&paths[0]).unwrap(), b"colour");
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"rough!");
+        // Only the maps are kept: no zip, no partial file.
+        let mut left: Vec<String> = std::fs::read_dir(dir.join("assets/ground"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["base.jpg", "roughness.jpg"]);
+
+        // A member not in the zip, or not as pinned, is not kept.
+        let wrong = File {
+            name: "normal.jpg",
+            member: Some("Ground_NormalGL.jpg"),
+            ..colour
+        };
+        let err = fetcher.fetch("ground", &[wrong], |_| {}).unwrap_err();
+        assert!(err.0.contains("isn't in the zip"), "{err}");
+        let swapped = File {
+            name: "height.jpg",
+            member: Some("Ground_Roughness.jpg"),
+            ..colour
+        };
+        let err = fetcher.fetch("ground", &[swapped], |_| {}).unwrap_err();
+        assert!(err.0.contains("SHA-256"), "{err}");
+        assert_eq!(
+            std::fs::read_dir(dir.join("assets/ground"))
+                .unwrap()
+                .count(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "pack")]
+    #[test]
+    fn occlusion_and_roughness_given_apart_are_packed_as_arm() {
+        let dir = scratch("arm");
+        let ao = dir.join("ao.png");
+        let rough = dir.join("rough.png");
+        image::GrayImage::from_fn(4, 2, |x, _| image::Luma([x as u8 * 50]))
+            .save(&ao)
+            .unwrap();
+        image::GrayImage::from_fn(4, 2, |_, y| image::Luma([100 + y as u8]))
+            .save(&rough)
+            .unwrap();
+        let arm = dir.join("arm.png");
+        pack_arm(Some(&ao), &rough, &arm).unwrap();
+        let got = image::open(&arm).unwrap().to_rgb8();
+        assert_eq!(got.dimensions(), (4, 2));
+        assert_eq!(got.get_pixel(3, 1).0, [150, 101, 0]);
+        // No occlusion map: nothing occluded.
+        pack_arm(None, &rough, &arm).unwrap();
+        assert_eq!(
+            image::open(&arm).unwrap().to_rgb8().get_pixel(0, 0).0,
+            [255, 100, 0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_surface_given_apart_reads_its_packed_arm() {
+        let s = crate::catalogue::surface("grass").unwrap();
+        let fetcher = Fetcher::new("/assets", "look-test/0");
+        let files = fetcher.surface_files(s);
+        assert_eq!(files.arm, Path::new("/assets/grass").join(PACKED_ARM));
+        assert_eq!(files.base, Path::new("/assets/grass/base.jpg"));
+        assert_eq!(
+            files.height.as_deref(),
+            Some(Path::new("/assets/grass/height.jpg"))
+        );
+        let s = crate::catalogue::surface("oak").unwrap();
+        assert_eq!(
+            fetcher.surface_files(s).arm,
+            Path::new("/assets/oak/arm.jpg")
+        );
+        assert!(!fetcher.has_surface(s));
     }
 }

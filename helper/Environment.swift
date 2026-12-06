@@ -95,8 +95,10 @@ extension ExportPlan {
     }
     struct Maps: Decodable {
       var base: String, normal: String, arm: String
-      /// World units one repeat covers.
+      /// World units one repeat covers, across.
       var size: Float
+      /// A repeat's height over its width (1: square); none from an older plan.
+      var aspect: Float?
       var free: Bool
     }
     struct Particles: Decodable {
@@ -436,6 +438,7 @@ final class EnvironmentRenderer: @unchecked Sendable {
     }
     if let maps = s.world.maps {
       u[36] = SIMD4(0, max(1e-3, maps.size), maps.free ? 1 : 0, 1)
+      u[38].y = max(0.05, maps.aspect ?? 1)
     }
     u[37].z = max(0.1, s.world.reach ?? 4)
     u[37].w = 1
@@ -978,7 +981,8 @@ static float3 scanned(constant float4 *u, Tex tx, float2 xz, float foot, thread 
                       thread float3 &n, thread float &ao) {
   constexpr sampler s(address::repeat, filter::linear, mip_filter::linear);
   float size = u[36].y;
-  float2 uv = xz / size;
+  // A repeat may be taller or shorter than it is wide (u[38].y); 0 from no maps reads as square.
+  float2 uv = xz / (size * float2(1.0, u[38].y > 0.0 ? u[38].y : 1.0));
   float lod = max(0.0, log2(max(foot / size * u[36].w, 1e-6)));
   float4 b, nm, a;
   if (u[36].z > 0.5) {

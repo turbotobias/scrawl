@@ -574,6 +574,11 @@ const LOOK_SKIES: &[(&str, &[&str])] = &[
 ];
 /// Scanned surfaces by the phrases that name them (`look::catalogue::SURFACES`).
 const LOOK_SURFACES: &[(&str, &[&str])] = &[
+    // Before "concrete", which would take it.
+    (
+        "cast-concrete",
+        &["cast concrete", "smooth concrete", "board-marked concrete"],
+    ),
     ("worn-concrete", &["worn concrete", "concrete"]),
     ("dark-wood", &["dark wood"]),
     ("oak", &["oak"]),
@@ -593,6 +598,15 @@ const LOOK_SURFACES: &[(&str, &[&str])] = &[
     ("ceramic", &["ceramic tiles", "ceramic", "tiles", "tiled"]),
     ("granite", &["granite"]),
     ("asphalt", &["asphalt", "tarmac"]),
+    ("road", &["road surface", "road"]),
+    ("grass", &["grass", "lawn"]),
+    ("forest-floor", &["forest floor", "fallen leaves"]),
+    ("soil", &["soil", "dirt"]),
+    ("sand", &["sand", "beach"]),
+    // Not "snow" alone: that is falling snow.
+    ("snow", &["snowy ground", "snow floor", "on snow"]),
+    ("rock", &["bare rock", "rock"]),
+    ("gravel", &["gravel"]),
     ("plain", &["plain floor"]),
 ];
 

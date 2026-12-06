@@ -866,9 +866,10 @@ reflects the device and takes its contact shadow, and haze thickens with distanc
 light, pick one of eight real skies (studios, a loft, clouds, a sunrise, a city by day and at dusk, a
 night) or your own `.hdr`/`.exr`: its sun casts the shadows, its light and reflections fall on every
 surface, and beyond the floor you see the place it was taken. The floor can be one of ten scanned
-surfaces (concrete, boards, oak, plywood, limestone, terrazzo, tiles, granite, asphalt) at their real
-size, and a tone curve rolls the highlights off neutrally or like film. They come from Poly Haven
-(CC0) and are fetched the first time a scene uses them ([where they come from](docs/studio-assets.md));
+surfaces (concrete, boards, oak, plywood, limestone, terrazzo, tiles, granite, asphalt) or one of nine
+grounds (road, cast concrete, grass, a forest's floor, soil, sand, snow, rock, gravel) at their real
+size, and a tone curve rolls the highlights off neutrally or like film. They come from Poly Haven and
+ambientCG (CC0) and are fetched the first time a scene uses them ([where they come from](docs/studio-assets.md));
 the picker names who made each one. If they help you, consider [supporting Poly Haven](https://www.patreon.com/polyhaven). There are also the
 screen's light on what's near it, fog, a grid, particles, depth of field, bloom, vignette and grain.
 The camera drifts, orbits, pushes in or rises, and flies in toward the screen for the zooms. A scene

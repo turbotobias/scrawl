@@ -2505,8 +2505,10 @@ pub struct MapsPlan {
     pub base: String,
     pub normal: String,
     pub arm: String,
-    /// World units one repeat of the maps covers.
+    /// World units one repeat of the maps covers, across.
     pub size: f32,
+    /// A repeat's height over its width (1: square).
+    pub aspect: f32,
     /// Whether its repeats may be broken up (a grain, not boards or tiles).
     pub free: bool,
 }
@@ -2533,6 +2535,7 @@ pub struct FoundSurface {
     /// Colour, normal, and ambient occlusion · roughness · metalness.
     pub maps: [std::path::PathBuf; 3],
     pub metres: f32,
+    pub aspect: f32,
     pub free: bool,
 }
 
@@ -2642,6 +2645,7 @@ pub fn plan(
             normal: found.maps[1].display().to_string(),
             arm: found.maps[2].display().to_string(),
             size: found.metres * w.scale * metres,
+            aspect: found.aspect,
             free: found.free,
         }),
         reach: w.reach,

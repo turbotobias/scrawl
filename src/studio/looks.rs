@@ -69,11 +69,15 @@ pub fn find(world: &World, own: Option<&Path>) -> Looks {
             }),
     };
     let surface = catalogue::surface(world.surface.as_str())
-        .filter(|s| fetcher.has(s.id, &s.maps.files()))
-        .map(|s| FoundSurface {
-            maps: s.maps.files().map(|f| fetcher.path(s.id, &f)),
-            metres: s.metres,
-            free: s.repeat == Repeat::Free,
+        .filter(|s| fetcher.has_surface(s))
+        .map(|s| {
+            let files = fetcher.surface_files(s);
+            FoundSurface {
+                maps: [files.base, files.normal, files.arm],
+                metres: s.metres,
+                aspect: s.aspect,
+                free: s.repeat == Repeat::Free,
+            }
         });
     Looks { sky, surface }
 }
@@ -88,7 +92,7 @@ pub fn missing(world: &World) -> Vec<(&'static str, &'static str)> {
         out.push((s.id, s.label));
     }
     if let Some(s) = catalogue::surface(world.surface.as_str())
-        && !fetcher.has(s.id, &s.maps.files())
+        && !fetcher.has_surface(s)
     {
         out.push((s.id, s.label));
     }
@@ -115,7 +119,7 @@ pub fn fetch(id: &str) -> Result<()> {
     }
     if let Some(s) = catalogue::surface(id) {
         fetcher
-            .fetch(s.id, &s.maps.files(), |f| {
+            .surface(s, |f| {
                 crate::capture::scrawl_log(format!(
                     "Studio: fetching {} ({}, {} MB) from {}",
                     s.label,
@@ -180,7 +184,7 @@ pub fn command(fetch_id: Option<&str>) -> Result<()> {
     println!("Surfaces (world.surface), besides the painted plain, concrete, wood and tile:");
     for s in catalogue::SURFACES {
         let files = s.maps.files();
-        let here = if fetcher.has(s.id, &files) {
+        let here = if fetcher.has_surface(s) {
             "here"
         } else {
             "not fetched"

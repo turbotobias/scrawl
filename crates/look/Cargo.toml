@@ -7,17 +7,22 @@ description = "The look of a 3D world, shared by Scrawl Studio and PaceMap: the 
 publish = false
 
 [features]
-default = ["decode"]
+default = ["decode", "fetch", "pack"]
+# Fetching the catalogue's files, checked by SHA-256 (`fetch`). Off for a renderer that only
+# shades and bakes (PaceMap's engine, in a browser too).
+fetch = ["dep:sha2"]
 # Reading .hdr and .exr skies into floats, for the bake.
-decode = ["dep:image"]
+decode = ["dep:image", "image/hdr", "image/exr", "fetch"]
+# Packing a surface's ARM when its source gives occlusion and roughness apart (JPEG in, PNG out).
+pack = ["dep:image", "image/jpeg", "image/png", "fetch"]
 # The shading translated to Metal, for a renderer that is not wgpu (Scrawl's build script).
 msl = ["dep:naga"]
 
 [dependencies]
 serde = { version = "=1.0.229", features = ["derive"] }
-sha2 = "=0.10.9"
+sha2 = { version = "=0.10.9", optional = true }
 # The versions PaceMap already locks, so taking this crate adds no new versions there.
-image = { version = "=0.25.10", default-features = false, features = ["hdr", "exr"], optional = true }
+image = { version = "=0.25.10", default-features = false, optional = true }
 naga = { version = "=29.0.4", default-features = false, features = ["wgsl-in", "msl-out"], optional = true }
 
 [dev-dependencies]

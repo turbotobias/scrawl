@@ -3,7 +3,9 @@
 //! - [`catalogue`]: the skies and surfaces a world can be made of, where each comes from, its
 //!   licence and its files pinned by SHA-256.
 //! - [`credits`]: who made each one, its credit line, and where to support its source.
-//! - [`fetch`]: getting those files into a folder, checked, once.
+//! - [`fetch`] (feature `fetch`): getting those files into a folder, checked, once; a zipped
+//!   source's files taken out of their zip, and a surface's ARM packed when its source gives its
+//!   maps apart.
 //! - [`bake`]: a sky's light measured from its photograph: the sun as a light that casts
 //!   shadows, the rest as nine numbers of ambient light, and an exposure that meters every sky
 //!   alike.
@@ -18,5 +20,6 @@
 pub mod bake;
 pub mod catalogue;
 pub mod credits;
+#[cfg(feature = "fetch")]
 pub mod fetch;
 pub mod shade;
