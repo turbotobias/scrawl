@@ -872,6 +872,15 @@ effect, the wallpaper, padding, corners and shadow, the trim, and the output (so
 or square, 1080p to 4K, 60 or 30 fps). ⌘Z undoes. Edits are saved in the bundle's `studio.json`;
 changing a setting regenerates the automatic zooms but keeps the ones you placed.
 
+Every section of the inspector folds away and remembers it, with a line of what it holds; every
+slider says its name and value to VoiceOver and goes back to its default with a double-click on its
+name. The timeline zooms in (⌘+, a pinch, or its slider) and follows the playhead; the trim's ends
+are wide enough to grab and show the length kept as they move. The keyboard button lists the keys:
+Space, ← → a frame (⇧ a second), Home and End, [ and ] to the previous or next zoom, Z for a zoom at
+the playhead, ⌫, Esc, L to loop playback and M to mute the preview. A failed export says why and
+tries again; a finished one shows in Finder. A missing video, an editor that stopped, or a file that
+has no sound each say so in the window rather than failing quietly.
+
 **Environment.** Instead of the flat wallpaper, the recording can play on the screen of a device (a
 card, laptop, display, phone or tablet) in a lit 3D scene. The phone is an iPhone at real size: a
 titanium frame, the Dynamic Island, the camera plateau and its lenses, the buttons. It rests the way a
@@ -933,6 +942,13 @@ stretch, one break on the music's drop and a landing, times each beat for readin
 the beat, writes music for it and renders an MP4. Each film is a folder in `~/Movies/Scrawl Studio`
 with the brief, the film and `score.md`: the idea, the shape drawn, every beat with why it is that
 long, and a table for you to mark each beat too fast, right or too slow.
+
+Make can be stopped (⌘.), and you can keep working on another film while one is made. Drag what's in
+a film to put it in order; a moved or deleted file shows as missing with **Find It…**. A finished
+film opens, shares, saves a copy or drags straight into Finder or a chat, and says when you've
+changed the film since it was made. Films go to the Trash from their menu; recordings stay where
+they are. The sidebar filters films and recordings, shows which are already in the film, and a
+recording's editor opens once (a second click brings it to the front).
 
 **Presets.** A preset is a guide that Claude Code follows to direct the film: the video template
 (built in when Claude Code has the skill), or any file or folder you add, such as a style guide, a

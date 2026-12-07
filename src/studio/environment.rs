@@ -894,8 +894,9 @@ pub(crate) fn merge_props<T: Serialize + serde::de::DeserializeOwned>(
     changed
 }
 
-/// `props` for the window and the on-device model: path, about, kind and range or choices.
-pub(crate) fn schema_of(props: &[Prop]) -> Value {
+/// `props` for the window and the on-device model: path, about, kind and range or choices, and
+/// the value in `defaults` (the window puts a control back to it).
+pub(crate) fn schema_of(props: &[Prop], defaults: &Value) -> Value {
     Value::Array(
         props
             .iter()
@@ -903,6 +904,9 @@ pub(crate) fn schema_of(props: &[Prop]) -> Value {
                 let mut o = Map::new();
                 o.insert("path".into(), p.path.into());
                 o.insert("about".into(), p.about.into());
+                if let Some(v) = at(defaults, p.path) {
+                    o.insert("default".into(), v.clone());
+                }
                 match p.kind {
                     Kind::Number { min, max } => {
                         o.insert("kind".into(), "number".into());
@@ -2782,7 +2786,10 @@ pub fn picture_size(crop_px: (f32, f32), out: (u32, u32), zooms: f32) -> [u32; 2
 
 /// The model-facing description of every property, for `scrawl-helper describe-environment`.
 pub fn schema() -> Value {
-    schema_of(PROPS)
+    schema_of(
+        PROPS,
+        &serde_json::to_value(Environment::default()).unwrap_or_default(),
+    )
 }
 
 #[cfg(test)]
@@ -2799,6 +2806,26 @@ mod tests {
         assert_eq!(rgb.to_hex(), "#ff0000");
         let rgb: Rgb = serde_json::from_value(serde_json::json!([0.0, 0.5, 1.0])).unwrap();
         assert_eq!(rgb.to_hex(), "#0080ff");
+    }
+
+    #[test]
+    fn the_window_gets_each_control_s_default_to_put_it_back() {
+        for schema in [schema(), crate::studio::sound::schema()] {
+            for prop in schema.as_array().unwrap() {
+                assert!(prop.get("default").is_some(), "{prop}");
+            }
+        }
+        let zoom = schema()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["path"] == "camera.fov")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            zoom["default"],
+            serde_json::to_value(Environment::default()).unwrap()["camera"]["fov"]
+        );
     }
 
     #[test]

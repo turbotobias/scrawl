@@ -107,6 +107,7 @@ Try it at example.com
 Name" [--length 30] [--frame wide|tall|square] [--loop] [--look dusk|ocean|mint|graphite|paper]
 scrawl film score <film>          # the plan alone: <film>/score.md
 scrawl film make <film> [--json]  # plan and render: <film>/film.mp4
+SCRAWL_DESK_RENDER=desk.png ~/Applications/"Scrawl Studio.app"/Contents/MacOS/scrawl-helper studio-app  # the desk as a picture, never shown
 scrawl film list | recordings     # films, and captures to use
 scrawl film open [files]          # hand them to the app (opens behind the window in front)
 ```

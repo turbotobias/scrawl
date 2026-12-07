@@ -39,6 +39,25 @@ A film is a folder in `~/Movies/Scrawl Studio` (`SCRAWL_FILMS_DIR` moves it; tes
 Text dropped on the desk is added to the words; anything else is copied in. A text field, a drop
 zone, three choices and Make: the button shows each step and its progress.
 
+### Working on the desk
+
+| What | How |
+|---|---|
+| Stop a Make | the ■ beside the button, or ⌘.; it stops the director's `claude` and `ffmpeg` too. Quitting while one runs asks first |
+| Another film while one is made | choose it; the Make button says another is being made, with **Show It** and **Stop**. The result lands on its own film |
+| Order of what's in a film | drag a tile onto another, or Move Earlier / Later in its menu; footage is numbered when there's more than one |
+| A file moved or deleted | its tile says **Missing** with **Find It…**; Make won't start until it's found or taken out |
+| The same recording twice | not added again; the sidebar marks the ones in this film |
+| An empty film | Make is off until there are words or something to use; New Film reuses an empty one instead of leaving another folder |
+| A finished film | Open, Share…, Save a Copy…, drag it out, Show in Finder, the score, the director's notes; a note when the film changed since |
+| Films you don't want | Move to Trash… in a film's menu (or File); its recordings stay where they are |
+| Many films | the filter above the sidebar narrows films and recordings |
+| Editors | one window per recording; opening shows a spinner on the row, and a second open brings it to the front |
+
+Behind other apps the desk stops looking for new films and recordings, and catches up when it
+comes back. `SCRAWL_DESK_RENDER=desk.png` (with `SCRAWL_FILMS_DIR`, and `SCRAWL_DESK_FILM` for the
+film shown) draws the desk to a picture without showing it, for checking its layout.
+
 ## The template
 
 Make reads everything first: each capture's story (what it says and draws, the quiet cut out, the

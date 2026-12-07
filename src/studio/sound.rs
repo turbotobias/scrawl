@@ -469,7 +469,10 @@ pub const PROPS: &[Prop] = &[
 ];
 
 pub fn schema() -> Value {
-    schema_of(PROPS)
+    schema_of(
+        PROPS,
+        &serde_json::to_value(Sound::default()).unwrap_or_default(),
+    )
 }
 
 impl Sound {

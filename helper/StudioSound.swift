@@ -226,23 +226,33 @@ extension StudioModel {
     request("matchReference")
   }
 
-  /// An audio file laid on the timeline at `t` (its length read first).
+  /// An audio file laid on the timeline at `t` (its length read first). A video's sound is
+  /// taken; a file with no sound, a folder or a picture is turned away with why.
   func addSound(_ url: URL, at t: Double) {
     Task { @MainActor in
-      let seconds = (try? await AVURLAsset(url: url).load(.duration).seconds) ?? 0
-      guard seconds.isFinite, seconds > 0 else {
-        self.error = "\(url.lastPathComponent) has no sound Studio can read"
+      var isDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+        self.error = "\(url.lastPathComponent) is a folder: drop the audio files in it instead"
         return
       }
-      self.request("addSound", ["path": url.path, "t": Int(max(0, t).rounded()), "fileMs": Int((seconds * 1000).rounded())])
+      let asset = AVURLAsset(url: url)
+      let tracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+      let seconds = (try? await asset.load(.duration).seconds) ?? 0
+      guard !tracks.isEmpty, seconds.isFinite, seconds > 0.05 else {
+        self.error = "\(url.lastPathComponent) has no sound Studio can read: use an audio file (or a video with sound)"
+        return
+      }
+      let at = max(0, min(t, self.span - 100))
+      self.request("addSound", ["path": url.path, "t": Int(at.rounded()), "fileMs": Int((seconds * 1000).rounded())])
     }
   }
 
   func chooseSound() {
     let panel = NSOpenPanel()
-    panel.allowedContentTypes = [.audio]
+    panel.allowedContentTypes = [.audio, .movie]
     panel.allowsMultipleSelection = true
     panel.prompt = "Add"
+    panel.message = "Sounds to lay on the timeline at the playhead (\(clock(playhead)))"
     guard panel.runModal() == .OK else { return }
     for url in panel.urls { addSound(url, at: playhead) }
   }
@@ -266,8 +276,16 @@ extension StudioModel {
 
   func removeSelectedClip() {
     guard let selectedClip, clips.indices.contains(selectedClip) else { return }
+    // A slider change still waiting goes first, so it can't land on the clip after this one.
+    flushClips()
     request("removeSound", ["index": selectedClip])
     self.selectedClip = nil
+  }
+
+  /// Whether a clip's file is still where it was laid from.
+  func clipMissing(_ index: Int) -> Bool {
+    guard clips.indices.contains(index), let path = clips[index]["path"]?.string else { return false }
+    return !FileManager.default.fileExists(atPath: path)
   }
 
   /// The `soundReady`, `soundError`, `soundTask` and sound `described` messages.
@@ -329,13 +347,11 @@ struct StudioSoundSection: View {
   @State private var open: Set<String> = []
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack {
-        Text("Sound").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).textCase(.uppercase)
-        Spacer()
-        Toggle("Sound", isOn: model.soundToggle("on")).toggleStyle(.switch).controlSize(.mini).labelsHidden()
-          .help("Music, sound effects and the voice mixed for the video (off: the recording's own audio)")
-      }
+    InspectorSection(title: "Sound", id: "sound", summary: summary) {
+      Toggle("Studio sound", isOn: model.soundToggle("on")).toggleStyle(.switch).controlSize(.mini).labelsHidden()
+        .help("Music, sound effects and the voice mixed for the video (off: the recording's own audio)")
+        .accessibilityLabel("Studio sound")
+    } content: {
       presets
       describeField
       if model.soundOn {
@@ -363,7 +379,18 @@ struct StudioSoundSection: View {
         Spacer()
       }
       .controlSize(.small)
+      if !model.soundOn {
+        Text("Off: the video keeps the recording's own sound. Pick a style to score it.")
+          .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      }
     }
+  }
+
+  private var summary: String {
+    guard model.soundOn else { return model.clips.isEmpty ? "Off" : "Off · \(model.clips.count) laid" }
+    if model.soundRendering { return "Mixing…" }
+    if let lane = model.sound?.lane, model.sound?.music == true { return "\(StudioSoundText.choice(lane.style)) · \(Int(lane.tempo.rounded())) BPM" }
+    return model.soundPreset ?? "On"
   }
 
   private var presets: some View {
@@ -392,6 +419,7 @@ struct StudioSoundSection: View {
         }
         .buttonStyle(.plain)
         .help(preset.builtIn ? preset.name : "\(preset.name) (yours)")
+        .studioChoice(preset.builtIn ? "\(preset.name) sound" : "\(preset.name) sound, yours", selected: selected)
         .contextMenu {
           if !preset.builtIn {
             Button("Delete “\(preset.name)”", role: .destructive) { model.deleteSoundPreset(preset.name) }
@@ -408,6 +436,7 @@ struct StudioSoundSection: View {
           .textFieldStyle(.roundedBorder)
           .onSubmit(send)
           .disabled(model.describingSound)
+          .accessibilityLabel("Describe the sound")
         if model.describingSound {
           ProgressView().controlSize(.small).frame(width: 18)
         } else {
@@ -415,7 +444,8 @@ struct StudioSoundSection: View {
             .buttonStyle(.plain)
             .foregroundStyle(text.isEmpty ? Color.secondary : Color.accentColor)
             .disabled(text.isEmpty)
-            .help("Change the sound as described")
+            .help("Change the sound as described (Return)")
+            .accessibilityLabel("Change the sound as described")
         }
       }
       if model.describingSound {
@@ -459,6 +489,8 @@ struct StudioSoundSection: View {
       Button(action: model.reroll) { Image(systemName: "dice") }
         .buttonStyle(.borderless)
         .help("Another take: a new melody and patterns with the same settings")
+        .accessibilityLabel("Another take")
+        .disabled(model.sound?.music != true)
     }
     if let error = model.soundError {
       Text(error).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -478,6 +510,7 @@ struct StudioSoundSection: View {
           Button(action: model.forgetReference) { Image(systemName: "xmark.circle.fill") }
             .buttonStyle(.plain).foregroundStyle(.secondary)
             .help("Stop making the music like this song")
+            .accessibilityLabel("Stop making the music like \(reference.name)")
         }
         HStack(spacing: 6) {
           if let m = model.sound?.match {
@@ -554,16 +587,9 @@ struct StudioSoundSection: View {
   @ViewBuilder private func control(_ prop: StudioEnvProp) -> some View {
     switch prop.kind {
     case "number":
-      VStack(alignment: .leading, spacing: 2) {
-        HStack {
-          Text(StudioSoundText.label(prop))
-          Spacer()
-          Text(StudioSoundText.shown(prop, model.soundNumber(prop).wrappedValue)).foregroundStyle(.secondary).monospacedDigit()
-        }
-        .font(.callout)
-        Slider(value: model.soundNumber(prop), in: prop.min...max(prop.min + 0.001, prop.max)).controlSize(.small)
-      }
-      .help(prop.about.prefix(1).uppercased() + prop.about.dropFirst())
+      StudioSlider(label: StudioSoundText.label(prop), value: model.soundNumber(prop), range: prop.min...prop.max,
+                   shown: StudioSoundText.shown(prop, model.soundNumber(prop).wrappedValue),
+                   reset: prop.path == "music.seed" ? nil : prop.reset?.number, about: prop.about)
     case "toggle":
       Toggle(StudioSoundText.label(prop), isOn: model.soundToggle(prop.path)).font(.callout)
     case "choice":
@@ -586,40 +612,50 @@ struct StudioClipInspector: View {
   let index: Int
 
   var body: some View {
+    let name = model.clips[index]["name"]?.string ?? "Sound"
+    let at = model.clipNumber(index, "atMs"), length = model.clipNumber(index, "lengthMs")
     VStack(alignment: .leading, spacing: 10) {
-      Text("Selected sound").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).textCase(.uppercase)
-      Text("\(model.clips[index]["name"]?.string ?? "Sound") · \(clock(model.clipNumber(index, "atMs")))")
-        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-      slider("Level", "gainDb", -24...12) { String(format: "%+.0f dB", $0) }
-      slider("Pitch", "pitch", -12...12) { String(format: "%+.0f st", $0) }
-      slider("Speed", "rate", 0.25...4) { String(format: "%.2f×", $0) }
-      slider("Fade in", "fadeInMs", 0...4000) { String(format: "%.1f s", $0 / 1000) }
-      slider("Fade out", "fadeOutMs", 0...4000) { String(format: "%.1f s", $0 / 1000) }
-      slider("Reverb", "reverb", 0...1) { "\(Int(($0 * 100).rounded()))%" }
+      HStack {
+        Text("Selected sound").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).textCase(.uppercase)
+        Spacer()
+        Button { model.selectedClip = nil } label: { Image(systemName: "xmark") }
+          .buttonStyle(.borderless).help("Deselect (Esc)").accessibilityLabel("Deselect the sound")
+      }
+      Text("\(name) · \(clock(at)) – \(clock(at + length))")
+        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+      if model.clipMissing(index) {
+        StudioErrorBanner(text: "Its file is gone from where it was laid from, so the mix leaves it out.")
+      }
+      slider("Level", "gainDb", -24...12, reset: 0) { String(format: "%+.0f dB", $0) }
+      slider("Pitch", "pitch", -12...12, reset: 0) { String(format: "%+.0f st", $0) }
+      slider("Speed", "rate", 0.25...4, reset: 1) { String(format: "%.2f×", $0) }
+      slider("Fade in", "fadeInMs", 0...4000, reset: 0) { String(format: "%.1f s", $0 / 1000) }
+      slider("Fade out", "fadeOutMs", 0...4000, reset: 0) { String(format: "%.1f s", $0 / 1000) }
+      slider("Reverb", "reverb", 0...1, reset: 0) { "\(Int(($0 * 100).rounded()))%" }
       HStack {
         toggle("Loop", "looped")
         toggle("Reverse", "reverse")
         toggle("On the beat", "onBeat")
       }
       HStack {
+        Button("Go to It") { model.seek(at) }
+          .help("Move the playhead to where it starts")
+        if let path = model.clips[index]["path"]?.string, !model.clipMissing(index) {
+          Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: path)]) }
+        }
         Spacer()
         Button("Delete", role: .destructive) { model.removeSelectedClip() }
+          .help("Take it off the timeline (⌫)")
       }
       .controlSize(.small)
     }
   }
 
-  private func slider(_ label: String, _ key: String, _ range: ClosedRange<Double>, shown: @escaping (Double) -> String) -> some View {
+  private func slider(_ label: String, _ key: String, _ range: ClosedRange<Double>, reset: Double,
+                      shown: @escaping (Double) -> String) -> some View {
     let value = model.clipNumber(index, key)
-    return VStack(alignment: .leading, spacing: 2) {
-      HStack {
-        Text(label)
-        Spacer()
-        Text(shown(value)).foregroundStyle(.secondary).monospacedDigit()
-      }
-      .font(.callout)
-      Slider(value: Binding(get: { value }, set: { model.editClip(index, key, .number($0)) }), in: range).controlSize(.small)
-    }
+    return StudioSlider(label: label, value: Binding(get: { value }, set: { model.editClip(index, key, .number($0)) }),
+                        range: range, shown: shown(value), reset: reset)
   }
 
   private func toggle(_ label: String, _ key: String) -> some View {
@@ -706,7 +742,16 @@ struct StudioSoundLane: View {
       }
       .frame(width: max(6, right - left), height: height * 0.55)
       .offset(x: left, y: height * 0.4)
+      .overlay(alignment: .trailing) {
+        // Its end: drag to lengthen (looped) or shorten.
+        Color.clear.frame(width: 7).contentShape(Rectangle()).studioCursor(.resizeLeftRight)
+      }
       .help("\(clip["name"]?.string ?? "Sound") · drag to move, drag its end to lengthen (looped) or shorten")
+      .accessibilityElement()
+      .accessibilityLabel("Sound \(clip["name"]?.string ?? ""), \(clock(at)) to \(clock(at + length))")
+      .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+      .accessibilityAction { model.selectedClip = index; model.selected = nil }
+      .accessibilityAction(named: "Delete") { model.selectedClip = index; model.removeSelectedClip() }
       .gesture(
         DragGesture(minimumDistance: 2)
           .onChanged { value in

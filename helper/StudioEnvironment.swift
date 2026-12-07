@@ -8,7 +8,7 @@ import SwiftUI
 // answers with `described` (what was understood, and what wasn't).
 
 /// A JSON value as Scrawl sent it, kept whole so the settings go back unchanged.
-enum JSONValue: Codable, Equatable {
+enum JSONValue: Codable, Hashable {
   case null
   case bool(Bool)
   case number(Double)
@@ -90,6 +90,8 @@ struct StudioEnvProp: Hashable {
   var bylines: [String]
   var pages: [String]
   var supports: [String]
+  /// Its default, for putting it back.
+  var reset: JSONValue?
 
   init?(_ o: [String: Any]) {
     guard let path = o["path"] as? String, let kind = o["kind"] as? String else { return nil }
@@ -104,6 +106,7 @@ struct StudioEnvProp: Hashable {
     bylines = o["bylines"] as? [String] ?? []
     pages = o["pages"] as? [String] ?? []
     supports = o["supports"] as? [String] ?? []
+    reset = JSONValue(any: o["default"])
   }
 
   /// A choice as the picker shows it: "Small studio · Poly Haven".
@@ -264,13 +267,11 @@ struct StudioEnvironmentSection: View {
     (ProcessInfo.processInfo.environment["SCRAWL_STUDIO_RENDER_OPEN"] ?? "").split(separator: ",").map(String.init))
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack {
-        Text("Environment").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary).textCase(.uppercase)
-        Spacer()
-        Toggle("3D", isOn: model.toggle("on")).toggleStyle(.switch).controlSize(.mini).labelsHidden()
-          .help("Put the recording on a device in a 3D scene")
-      }
+    InspectorSection(title: "Environment", id: "environment", summary: summary) {
+      Toggle("3D scene", isOn: model.toggle("on")).toggleStyle(.switch).controlSize(.mini).labelsHidden()
+        .help("Put the recording on a device in a 3D scene")
+        .accessibilityLabel("3D scene")
+    } content: {
       presets
       describeField
       if model.environmentOn {
@@ -289,9 +290,14 @@ struct StudioEnvironmentSection: View {
             }
           }
         }
-        Text("Drag the preview to turn the camera.").font(.caption).foregroundStyle(.tertiary)
+        Text("Drag the preview to turn the camera.").font(.caption).foregroundStyle(.secondary)
       }
     }
+  }
+
+  private var summary: String {
+    guard model.environmentOn else { return "Off" }
+    return model.preset ?? "Your own"
   }
 
   private var presets: some View {
@@ -310,6 +316,7 @@ struct StudioEnvironmentSection: View {
         }
         .buttonStyle(.plain)
         .help(preset.builtIn ? preset.name : "\(preset.name) (yours)")
+        .studioChoice(preset.builtIn ? "\(preset.name) look" : "\(preset.name) look, yours", selected: selected)
         .contextMenu {
           if !preset.builtIn {
             Button("Delete “\(preset.name)”", role: .destructive) { model.deletePreset(preset.name) }
@@ -363,6 +370,7 @@ struct StudioEnvironmentSection: View {
           .textFieldStyle(.roundedBorder)
           .onSubmit(send)
           .disabled(model.describing)
+          .accessibilityLabel("Describe the environment")
         if model.describing {
           ProgressView().controlSize(.small).frame(width: 18)
         } else {
@@ -370,7 +378,8 @@ struct StudioEnvironmentSection: View {
             .buttonStyle(.plain)
             .foregroundStyle(text.isEmpty ? Color.secondary : Color.accentColor)
             .disabled(text.isEmpty)
-            .help("Change the environment as described")
+            .help("Change the environment as described (Return)")
+            .accessibilityLabel("Change the environment as described")
         }
       }
       if model.describing {
@@ -431,24 +440,20 @@ struct StudioEnvironmentSection: View {
   @ViewBuilder private func control(_ prop: StudioEnvProp) -> some View {
     switch prop.kind {
     case "number":
-      VStack(alignment: .leading, spacing: 2) {
-        HStack {
-          Text(prop.label)
-          Spacer()
-          Text(prop.shown(model.number(prop).wrappedValue)).foregroundStyle(.secondary).monospacedDigit()
-        }
-        .font(.callout)
-        Slider(value: model.number(prop), in: prop.min...max(prop.min + 0.001, prop.max)).controlSize(.small)
-      }
-      .help(prop.about.prefix(1).uppercased() + prop.about.dropFirst())
+      StudioSlider(label: prop.label, value: model.number(prop), range: prop.min...prop.max,
+                   shown: prop.shown(model.number(prop).wrappedValue), reset: prop.reset?.number, about: prop.about)
     case "color":
       ColorPicker(prop.label, selection: model.color(prop), supportsOpacity: false).font(.callout)
+        .contextMenu {
+          if let hex = prop.reset?.string { Button("Reset \(prop.label)") { model.setEnv(prop.path, .string(hex)) } }
+        }
     case "toggle":
       Toggle(prop.label, isOn: model.toggle(prop.path)).font(.callout)
     case "choice" where prop.path == "device.kind":
-      Picker("", selection: model.choice(prop)) {
+      Picker("Device", selection: model.choice(prop)) {
         ForEach(prop.choices, id: \.self) { kind in
           Image(systemName: Self.symbol(kind)).help(kind.capitalized).tag(kind)
+            .accessibilityLabel(kind.capitalized)
         }
       }
       .pickerStyle(.segmented)
