@@ -60,6 +60,18 @@ pub const CAPTION_INSET: f32 = 2.0;
 /// Where the words start inside the row's box, and their line pitch.
 pub const CAPTION_PX: f32 = 14.0;
 pub const CAPTION_LINE: f32 = 17.0;
+
+/// How long the pointer rests on Cancel or Finish before a press there counts. The capsule floats
+/// where the pointer works during a recording, and a tap while it crosses (a trackpad's tap to
+/// click, a palm) ended narrations nobody meant to end; a click someone means comes well after
+/// the pointer arrives.
+pub const SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Whether a press on `elem`, with the pointer on it for `rested` (`None`: it only just
+/// arrived), is taken.
+pub fn press_counts(elem: ElemId, rested: Option<std::time::Duration>) -> bool {
+    !elem.ends_recording() || rested.is_some_and(|rested| rested >= SETTLE)
+}
 pub const CAPTION_LINES: usize = 2;
 
 /// Core cap radius of a 32 pt chip for clearance checks (3 pt inside the 16 pt chip pill and 7 pt
@@ -401,6 +413,12 @@ impl ElemId {
         (Self::ToolArrow, Some(Tool::Arrow)),
         (Self::ToolRect, Some(Tool::Rect)),
     ];
+
+    /// Whether a press here ends the recording (Cancel · Finish), so it counts only once the
+    /// pointer has rested on it (`press_counts`).
+    pub const fn ends_recording(self) -> bool {
+        matches!(self, Self::Cancel | Self::Finish)
+    }
 
     pub const fn trace_key(self) -> &'static str {
         match self {
@@ -1836,6 +1854,28 @@ mod tests {
     use super::*;
 
     const FRAME_DT: f32 = 1.0 / 120.0;
+
+    #[test]
+    fn a_tap_while_the_pointer_crosses_finish_does_not_end_the_recording() {
+        use std::time::Duration;
+        for elem in [ElemId::Finish, ElemId::Cancel] {
+            // The pointer swept over it and a tap landed (37 ms on, as on 9 December).
+            assert!(!press_counts(elem, None));
+            assert!(!press_counts(elem, Some(Duration::from_millis(37))));
+            // Someone aimed for it: the pointer rests before the click.
+            assert!(press_counts(elem, Some(SETTLE)));
+            assert!(press_counts(elem, Some(Duration::from_millis(600))));
+        }
+        // Everything else answers at once.
+        for elem in [
+            ElemId::Paste,
+            ElemId::Record,
+            ElemId::ChipIphone,
+            ElemId::ToolPen,
+        ] {
+            assert!(press_counts(elem, None));
+        }
+    }
 
     /// Independent rounded-rect inside distance check (from `island/model.test.js`), written
     /// without sharing `outline_sdf` or `box_clearance` with the implementation under test.

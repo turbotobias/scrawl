@@ -1754,6 +1754,7 @@ impl ScrawlCoordinator {
     /// shortcut records.
     pub fn record_or_finish(&mut self, cx: &mut Context<Self>) {
         if self.is_recording() {
+            scrawl_log("record_or_finish: the menu or a Record button finishes the recording");
             self.finish_recording(cx);
         } else if self.is_selecting() {
             self.record_selected_mode(cx);
@@ -3559,6 +3560,11 @@ impl ScrawlCoordinator {
             }) => session.has_recording(),
             _ => return,
         };
+        scrawl_log(if recorded {
+            "phone_ended: the mirror ended by itself; keeping what it recorded"
+        } else {
+            "phone_ended: the mirror ended by itself before recording"
+        });
         if recorded {
             self.finish_recording(cx);
         } else {
@@ -4653,6 +4659,7 @@ impl HudPillWindow {
                     .opacity(alpha(1))
                     .when(interactive, |d| {
                         d.on_click(move |_, _, cx| {
+                            scrawl_log("hud: finish clicked");
                             c_finish.update(cx, |coord, cx| coord.finish_recording(cx));
                         })
                     }),

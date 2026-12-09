@@ -72,7 +72,10 @@ enum Phone {
 ///   {"event":"marker", "at": epochMs}                    M pressed in the mirror window
 ///   {"event":"finished", path, durationMs}               movie finalized; the helper then exits
 ///   {"event":"cancelled"} / {"event":"error", message}
-///   {"event":"warning", message}                         e.g. no microphone, so no narration
+///   {"event":"warning", message}                         e.g. no microphone, so no narration,
+///                                                        or the movie ended by itself and went on
+/// A movie AVFoundation ends by itself (the phone's video stumbled) goes on in a new piece; the
+/// pieces are joined at the stop, so `finished` still names one movie.
 /// Commands on stdin: `show`, `hide`, `start [PATH]`, `stop`, `cancel`. End of input means stop.
 final class Mirror: NSObject, NSApplicationDelegate, NSWindowDelegate, AVCaptureFileOutputRecordingDelegate {
   static func run(output: URL?, previewOnly: Bool = false, hiddenPreview: Bool = false, deviceID: String?, microphone: (id: String, name: String)? = nil, withoutMicrophone: Bool = false) -> Never {
@@ -109,6 +112,16 @@ final class Mirror: NSObject, NSApplicationDelegate, NSWindowDelegate, AVCapture
   var finished = false
   /// The movie output was asked to start (it starts once the phone's video is flowing).
   var movieRequested = false
+  /// The movie's pieces so far. AVFoundation ends a movie by itself when the phone's video
+  /// stumbles (a decoding error, a discontinuity, a format change); the recording goes on in a
+  /// new piece, and at the stop the pieces are joined into `output`, each where it began.
+  var parts: [MoviePart] = []
+  /// When the piece being recorded began (epoch ms).
+  var partStartedMs: Int?
+  /// Pieces begun after the first.
+  var restarts = 0
+  /// The pieces are being joined: the movie isn't late.
+  var joining = false
 
   init(output: URL?, previewOnly: Bool, hiddenPreview: Bool, deviceID: String?) {
     self.output = output
@@ -427,8 +440,9 @@ final class Mirror: NSObject, NSApplicationDelegate, NSWindowDelegate, AVCapture
       self.queue.async { session.stopRunning() }
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
-      guard !self.finished else { return }
-      self.die("Recording did not finish")
+      guard !self.finished, !self.joining else { return }
+      // A piece that was starting when the stop came never reports back; keep the ones before it.
+      if self.parts.isEmpty { self.die("Recording did not finish") } else { self.finishParts() }
     }
   }
 
@@ -457,23 +471,142 @@ final class Mirror: NSObject, NSApplicationDelegate, NSWindowDelegate, AVCapture
 
   func fileOutput(_: AVCaptureFileOutput, didStartRecordingTo _: URL, from _: [AVCaptureConnection]) {
     let started = nowMs()
-    DispatchQueue.main.async { emit(["event": "recording", "startedAt": started]) }
+    DispatchQueue.main.async {
+      self.partStartedMs = started
+      // The movie's clock is its first piece's.
+      if self.parts.isEmpty { emit(["event": "recording", "startedAt": started]) }
+    }
   }
 
   func fileOutput(_ fileOutput: AVCaptureFileOutput, didFinishRecordingTo url: URL, from _: [AVCaptureConnection], error: Error?) {
     let seconds = fileOutput.recordedDuration.seconds.isFinite ? fileOutput.recordedDuration.seconds : 0
     DispatchQueue.main.async {
       if self.cancelled {
+        for part in self.parts { try? FileManager.default.removeItem(at: part.url) }
         try? FileManager.default.removeItem(at: url)
         return self.finish(["event": "cancelled"])
       }
-      guard Self.recordingSucceeded(error: error, stopping: self.stopping, seconds: seconds),
-            FileManager.default.fileExists(atPath: url.path)
-      else {
+      if Self.recordingSucceeded(error: error, stopping: self.stopping, seconds: seconds),
+         FileManager.default.fileExists(atPath: url.path) {
+        self.parts.append(MoviePart(url: url, startedMs: self.partStartedMs ?? nowMs(), seconds: seconds))
+      }
+      self.partStartedMs = nil
+      if !self.stopping, self.keepRecording(after: error, seconds: seconds) { return }
+      guard !self.parts.isEmpty else {
         return self.die("Recording failed: \(error?.localizedDescription ?? "no movie was written")")
       }
-      self.finish(["event": "finished", "path": url.path, "durationMs": Int((seconds * 1000).rounded())])
+      self.finishParts()
     }
+  }
+
+  /// The movie ended without a stop. While the phone is still there, recording goes on in a new
+  /// piece, unless the last one barely began (the phone's video isn't coming back). Returns
+  /// whether it goes on.
+  private func keepRecording(after error: Error?, seconds: Double) -> Bool {
+    let reason = error.map { error -> String in
+      let ns = error as NSError
+      return "\(ns.localizedDescription) [\(ns.domain) \(ns.code)]"
+    } ?? "no reason given"
+    let at = Self.clock(parts.first.map { Double(nowMs() - $0.startedMs) / 1000 } ?? seconds)
+    guard let output, phoneInput != nil, session.isRunning, restarts < 20, restarts == 0 || seconds >= 1 else {
+      warn("The iPhone movie ended by itself at \(at): \(reason)")
+      return false
+    }
+    restarts += 1
+    let next = Self.partURL(output, restarts + 1)
+    try? FileManager.default.removeItem(at: next)
+    warn("The iPhone movie ended by itself at \(at) (\(reason)); recording goes on")
+    let movieOutput = movieOutput
+    queue.async {
+      if !movieOutput.isRecording { movieOutput.startRecording(to: next, recordingDelegate: self) }
+    }
+    return true
+  }
+
+  /// The movie's pieces as one movie at `output`, then done. A piece is laid where it began, so a
+  /// gap between pieces stays a gap and the narration and marks keep their places.
+  private func finishParts() {
+    guard !joining, !finished, let first = parts.first else { return }
+    guard parts.count > 1, let output else {
+      return finish(["event": "finished", "path": first.url.path, "durationMs": Int((first.seconds * 1000).rounded())])
+    }
+    joining = true
+    let parts = parts
+    Task {
+      let joined = await Self.join(parts, into: output)
+      DispatchQueue.main.async {
+        self.joining = false
+        switch joined {
+        case let .success(seconds):
+          for part in parts.dropFirst() { try? FileManager.default.removeItem(at: part.url) }
+          self.finish(["event": "finished", "path": output.path, "durationMs": Int((seconds * 1000).rounded())])
+        case let .failure(error):
+          let rest = parts.dropFirst().map(\.url.lastPathComponent).joined(separator: ", ")
+          self.warn("Could not join the iPhone movie's \(parts.count) pieces (\(error.localizedDescription)); the rest are beside it: \(rest)")
+          self.finish(["event": "finished", "path": first.url.path, "durationMs": Int((first.seconds * 1000).rounded())])
+        }
+      }
+    }
+  }
+
+  /// Joins `parts` (the first is already at `output`) without re-encoding, each at its own time
+  /// after the first. Returns the joined movie's length in seconds.
+  static func join(_ parts: [MoviePart], into output: URL) async -> Result<Double, Error> {
+    let composition = AVMutableComposition()
+    var slots: [AVMediaType: AVMutableCompositionTrack] = [:]
+    let origin = parts.first?.startedMs ?? 0
+    do {
+      for part in parts {
+        let asset = AVURLAsset(url: part.url)
+        let length = try await asset.load(.duration)
+        guard length > .zero else { continue }
+        let wanted = CMTime(value: CMTimeValue(part.startedMs - origin), timescale: 1000)
+        let at = CMTimeMaximum(wanted, composition.duration)
+        // One track of each kind per piece: a second one laid at the same time would push the
+        // rest of the movie later.
+        for kind in [AVMediaType.video, .audio] {
+          guard let track = try await asset.loadTracks(withMediaType: kind).first else { continue }
+          let slot = slots[kind] ?? composition.addMutableTrack(withMediaType: kind, preferredTrackID: kCMPersistentTrackID_Invalid)
+          guard let slot else { continue }
+          slots[kind] = slot
+          let end = slot.timeRange.end.isValid ? slot.timeRange.end : .zero
+          if end < at {
+            slot.insertEmptyTimeRange(CMTimeRange(start: end, end: at))
+          }
+          try slot.insertTimeRange(CMTimeRange(start: .zero, duration: length), of: track, at: at)
+        }
+      }
+      let joined = output.deletingLastPathComponent().appendingPathComponent(".joining-\(output.lastPathComponent)")
+      try? FileManager.default.removeItem(at: joined)
+      guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+        throw HelperError("Could not start joining")
+      }
+      export.outputURL = joined
+      export.outputFileType = .mov
+      await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+        export.exportAsynchronously { done.resume() }
+      }
+      guard export.status == .completed else {
+        try? FileManager.default.removeItem(at: joined)
+        throw export.error ?? HelperError("Joining did not finish")
+      }
+      _ = try FileManager.default.replaceItemAt(output, withItemAt: joined)
+      return .success(composition.duration.seconds)
+    } catch {
+      return .failure(error)
+    }
+  }
+
+  /// The `n`th piece of `output` (`recording-2.mov`), beside it.
+  static func partURL(_ output: URL, _ n: Int) -> URL {
+    let name = "\(output.deletingPathExtension().lastPathComponent)-\(n).\(output.pathExtension)"
+    return output.deletingLastPathComponent().appendingPathComponent(name)
+  }
+
+  /// `2:37` for 157 seconds.
+  static func clock(_ seconds: Double) -> String {
+    let whole = max(0, Int(seconds.rounded(.down)))
+    return String(format: "%d:%02d", whole / 60, whole % 60)
   }
 
   /// AVFoundation reports some clean stops as errors; only trust those it marks as finished,
@@ -483,6 +616,13 @@ final class Mirror: NSObject, NSApplicationDelegate, NSWindowDelegate, AVCapture
     if (error as NSError).userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true { return true }
     return stopping && seconds > 0.1
   }
+}
+
+/// One piece of an iPhone movie: where it is, when it began (epoch ms) and how long it ran.
+struct MoviePart {
+  let url: URL
+  let startedMs: Int
+  let seconds: Double
 }
 
 /// Key-capable so M can drop a marker while the mirror is frontmost.

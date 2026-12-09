@@ -48,6 +48,7 @@ pub struct PhoneSession {
     stdin: Option<ChildStdin>,
     reader: Option<JoinHandle<()>>,
     state: Arc<Mutex<MirrorState>>,
+    /// Scrawl asked the mirror to end (stop or cancel): its end isn't news (`PhoneEnded`).
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     started_at: Instant,
     session_epoch_ms: u64,
@@ -302,15 +303,23 @@ impl PhoneSession {
                         }
                     }
                 }
-                reader_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .ended = true;
+                let finished = {
+                    let mut state = reader_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.ended = true;
+                    state.finished.is_some()
+                };
                 // The helper ended; if Scrawl didn't ask (phone unplugged, no phone, denied),
                 // let the app finish or cancel the capture.
                 if !reader_cancelled.load(std::sync::atomic::Ordering::Acquire)
                     && let Some(telemetry) = &telemetry
                 {
+                    scrawl_log(if finished {
+                        "iPhone mirror ended without being asked, its movie finished"
+                    } else {
+                        "iPhone mirror ended without being asked"
+                    });
                     let _ = telemetry.ui_sender.try_send(LiveOverlayEvent::PhoneEnded);
                 }
             })
@@ -472,8 +481,11 @@ impl PhoneSession {
                     .ok()
                     .map(|audio| (audio, began))
             });
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
         self.send("stop");
-        self.wait(Duration::from_secs(15));
+        // Long enough for a movie the helper recorded in pieces to be joined.
+        self.wait(Duration::from_secs(60));
         let state = std::mem::take(&mut *self.lock());
         let Some((movie, _)) = state.finished else {
             bail!(
@@ -555,13 +567,16 @@ fn narrate(narration: &Narration, movie: Option<&[f32]>) -> Result<Narrated> {
     let Some(movie) = movie.filter(|m| !m.is_empty()) else {
         return Ok((mac, mac_note, tracks));
     };
+    // The movie's sound can end before its picture (macOS paused its microphone a moment, as
+    // when AirPods reconnect), while the Mac's inputs run to the press, which comes before the
+    // movie's end: the narration runs to whichever is longer, so no last words are cut.
+    let len = movie.len().max(mac.len());
     tracks.push(("The iPhone video's own sound".into(), movie.to_vec()));
     for (_, samples) in &mut tracks {
-        samples.resize(movie.len(), 0.0);
+        samples.resize(len, 0.0);
     }
     let (mut merged, chosen) = crate::audio::merge(&[mac, movie.to_vec()]);
-    // The movie is the capture's clock: nothing after it ends.
-    merged.truncate(movie.len());
+    merged.truncate(len);
     let movie_from = chosen.iter().position(|&take| take == 1);
     let note = movie_from
         .map(|second| {
@@ -2166,6 +2181,14 @@ mod tests {
         // A movie without a microphone track: the Mac's alone.
         let (merged, _, _) = narrate(&mac_of(&mac, 0), None).unwrap();
         assert_eq!(merged.len(), mac.len());
+
+        // The movie's sound stopped at 0:04 of 0:06 (its microphone paused): the Mac's inputs
+        // carry the last words to the press, and every track keeps them.
+        let short = speech(4, 0.0005, &talk);
+        let (merged, _, tracks) = narrate(&mac_of(&mac, 0), Some(&short)).unwrap();
+        assert_eq!(merged.len(), mac.len());
+        assert!((merged[5 * RATE + RATE / 2] - mac[5 * RATE + RATE / 2]).abs() < 1e-4);
+        assert!(tracks.iter().all(|(_, samples)| samples.len() == mac.len()));
 
         // The mirror's first frame came 2 s after the press: those 2 s are kept for the words.
         let early = mac_of(&mac, -2_000);

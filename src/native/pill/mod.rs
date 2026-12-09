@@ -338,6 +338,8 @@ struct PillRuntimeState {
     ignores_mouse: bool,
     was_mouse_down: bool,
     press_down_elem: Option<ElemId>,
+    /// The element under the pointer and since when (`model::press_counts`).
+    hover_since: Option<(ElemId, std::time::Instant)>,
     paste_drag_start_screen: Option<[f32; 2]>,
     action_tx: flume::Sender<PillAction>,
     levels: crate::live_audio::Levels,
@@ -481,6 +483,7 @@ impl NativePill {
                 ignores_mouse: true,
                 was_mouse_down: false,
                 press_down_elem: None,
+                hover_since: None,
                 paste_drag_start_screen: None,
                 action_tx,
                 levels: Default::default(),
@@ -927,9 +930,35 @@ impl PillRuntimeState {
         if self.model.hovered != prev_hover || self.model.pressed != prev_press {
             self.dirty = true;
         }
+        if self.hover_since.map(|(elem, _)| elem) != self.model.hovered {
+            self.hover_since = self
+                .model
+                .hovered
+                .map(|elem| (elem, std::time::Instant::now()));
+        }
 
         if mouse_down && !self.was_mouse_down {
-            let hit = pos_opt.and_then(|[x, y]| self.model.hit_element(x, y));
+            // The button state is the whole Mac's: a press counts only where the capsule is the
+            // window on top, not on a window over it.
+            let on_top = pos_opt.is_some() && self.on_top_at(mouse_ns);
+            let pos_opt = pos_opt.filter(|_| on_top);
+            let hit = pos_opt
+                .and_then(|[x, y]| self.model.hit_element(x, y))
+                .filter(|&elem| {
+                    let rested = self
+                        .hover_since
+                        .filter(|&(on, _)| on == elem)
+                        .map(|(_, since)| since.elapsed());
+                    let counts = model::press_counts(elem, rested);
+                    if !counts {
+                        crate::capture::scrawl_log(format!(
+                            "capsule: a press on {} {} ms after the pointer reached it; not a click",
+                            elem.trace_key(),
+                            rested.map_or(0, |r| r.as_millis())
+                        ));
+                    }
+                    counts
+                });
             self.press_down_elem = hit;
             if hit == Some(ElemId::Paste) {
                 self.paste_drag_start_screen = Some(screen_pt);
@@ -937,7 +966,7 @@ impl PillRuntimeState {
                 self.paste_drag_start_screen = None;
             }
             // Anywhere else on the capsule, a press that moves drags it.
-            self.drag = (inside_island && hit != Some(ElemId::Paste)).then_some(Drag {
+            self.drag = (inside_island && on_top && hit != Some(ElemId::Paste)).then_some(Drag {
                 grab: screen_pt,
                 from: self.screen_origin_top_left,
                 moving: false,
@@ -967,6 +996,23 @@ impl PillRuntimeState {
             self.paste_drag_start_screen = None;
         }
         self.was_mouse_down = mouse_down;
+    }
+
+    /// Whether the window on top at `point` (AppKit global points) is Scrawl's: the capsule, or
+    /// one of its tips over it, not another app's window covering it.
+    fn on_top_at(&self, point: NSPoint) -> bool {
+        let (Some(cls), Some(mtm)) = (AnyClass::get(c"NSWindow"), MainThreadMarker::new()) else {
+            return true;
+        };
+        let top: isize = unsafe {
+            msg_send![cls, windowNumberAtPoint: point, belowWindowWithWindowNumber: 0isize]
+        };
+        top <= 0
+            || top == self.window.windowNumber()
+            || objc2_app_kit::NSApplication::sharedApplication(mtm)
+                .windows()
+                .iter()
+                .any(|window| window.windowNumber() == top)
     }
 
     /// With the button still down after a press on the capsule: once it has moved
@@ -1066,6 +1112,9 @@ impl PillRuntimeState {
     }
 
     fn dispatch_click(&self, elem: ElemId) {
+        if elem.ends_recording() {
+            crate::capture::scrawl_log(format!("capsule: {} clicked", elem.trace_key()));
+        }
         let is_selecting = matches!(self.model.pres, Pres::Selecting { .. });
         let action = match elem {
             ElemId::ChipArea => {
